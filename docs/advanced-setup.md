@@ -118,11 +118,11 @@ npm i -g google-auth-library
 gcloud auth application-default login
 export GEMINI_VERTEX_PROJECT=my-gcp-project
 export GEMINI_VERTEX_LOCATION=global
-openclaude --provider gemini-vertex --model gemini-2.5-flash
+openclaude --provider gemini-vertex --model gemini-3.8-flash
 ```
 
 Alternatively set `CLAUDE_CODE_USE_GEMINI_VERTEX=1` and
-`GEMINI_VERTEX_MODEL=gemini-2.5-flash`. Project aliases are checked in order:
+`GEMINI_VERTEX_MODEL=gemini-3.8-flash`. Project aliases are checked in order:
 `GEMINI_VERTEX_PROJECT`, `GOOGLE_CLOUD_PROJECT`, `GCLOUD_PROJECT`,
 `GOOGLE_PROJECT_ID`. ADC may supply the project when none is set. ADC supports
 `GOOGLE_APPLICATION_CREDENTIALS` and the ambient Google credential chain.
@@ -626,6 +626,16 @@ for that profile. Query options such as `?reasoning=high` or `?thinking=disabled
 remain in the selected model, but context-limit keys use the model name before
 `?`. For example, `gpt-5.4?reasoning=high` uses the `gpt-5.4` context limit.
 
+### Session behavior
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `CLAUDE_CODE_DISABLE_ULTRATHINK` | No | Set truthy to stop the `ultrathink` keyword from raising the turn to high effort |
+| `CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES` | No | Set truthy to stop periodic forked-agent progress-summary requests for running agents |
+| `CLAUDE_CODE_DISABLE_FILE_MENTIONS` | No | Set truthy so `@`-mentioned files pass their path only; contents are not read into context |
+| `CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND` | No | Set truthy to stop advertising MCP task support, so tools/call never returns a server-side task. Tools a server marks `taskSupport: "required"` become unavailable |
+| `CLAUDE_CODE_RESUME_HINT_COMMAND` | No | Override the program name printed in the exit-time resume hint (default: `openclaude`) |
+
 ### Web search
 
 [Exa](https://exa.ai) is the default web search backend. With no setup, searches
@@ -806,6 +816,44 @@ Notes:
 
   Source builds (`bun install`) already include it as a dev dependency, so no
   extra step is needed there.
+
+## OpenTelemetry logs (opt-in)
+
+OpenClaude can emit `claude_code.*` log events to your own OTLP collector over
+OTLP/HTTP JSON. This is off by default; nothing is sent anywhere unless you
+enable it and point it at an endpoint:
+
+```bash
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+```
+
+Events are batched and POSTed to `<endpoint>/v1/logs`. Supported variables:
+
+- `CLAUDE_CODE_ENABLE_TELEMETRY`: master switch, required.
+- `OTEL_LOGS_EXPORTER`: `otlp` (default), `console` (print each event as a JSON
+  line to stdout, no endpoint needed), or `none`.
+- `OTEL_EXPORTER_OTLP_ENDPOINT`: base endpoint; `/v1/logs` is appended.
+- `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`: full logs endpoint, takes precedence.
+- `OTEL_EXPORTER_OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_LOGS_HEADERS`:
+  `key=value,key2=value2` request headers (for collector auth).
+- `OTEL_LOGS_EXPORT_INTERVAL`: batch flush interval in ms (default 5000).
+- `OTEL_EXPORTER_OTLP_TIMEOUT`: export request timeout in ms (default 10000).
+- `OTEL_RESOURCE_ATTRIBUTES`: `key=value,key2=value2` resource attributes added
+  to every batch.
+- `OTEL_LOG_USER_PROMPTS`: include prompt text in `user_prompt` events.
+  Without it prompts are sent as `<REDACTED>`.
+- `OTEL_LOG_TOOL_DETAILS`: include tool parameters (bash commands, MCP server
+  and tool names, MCP server URLs), raw error output, and free-text safety
+  reasons in tool and safety events. Off by default; MCP tool names are
+  reported as `mcp_tool`, errors are sent as a classified category, and
+  safety reasons are limited to categorical values.
+
+Emitted events include `claude_code.user_prompt`, `claude_code.api_request`
+and `claude_code.api_error` (with `gen_ai.*` semantic-convention attributes),
+`claude_code.tool_result`, `claude_code.safety_event` (which mechanism denied
+or prompted on a tool call), and hook lifecycle events. Tool events from
+subagents carry `agent_id` and `parent_agent_id`.
 
 ## Safety strictness
 
@@ -1048,6 +1096,18 @@ message count, memory pressure, or context-overflow recovery. It shows `none`
 before the first compaction and `reason not recorded` for automatic compactions
 saved by earlier versions.
 
+### Idle compaction
+
+A session left idle for roughly 54 minutes with at least 200,000 estimated
+tokens compacts automatically, posting a notice when it does. Any activity (a
+new turn) resets the timer, and a session already compacted at its current
+size is not compacted again until new content arrives.
+
+Idle compaction is on by default. Turn it off with the **Idle compact** option
+in `/config`, or set `"idleCompaction": false` in `~/.openclaude.json`.
+`DISABLE_COMPACT` disables it along with the other compaction paths. Lower or
+raise the size threshold with `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`.
+
 ### Long-session memory guard validation
 
 For changes that touch auto-compact, provider request conversion, transcript
@@ -1077,3 +1137,30 @@ project's `disabledMcpServers` key to restore inheritance. Builtin servers that
 are disabled by default keep their separate project-level `enabledMcpServers`
 allowlist. Existing running sessions are not forcibly disconnected by a toggle
 in another project.
+
+## MCP server tasks
+
+A server that supports the MCP tasks extension may answer a `tools/call` with
+a task handle instead of a result when the tool's listing marks it
+`execution.taskSupport`. When that happens, OpenClaude registers a
+`mcp_server` background task, returns a "task started" result immediately,
+and delivers the real result as a task notification when the server finishes.
+The task list (`/tasks` or the background-tasks dialog) shows these under
+"Server tasks"; `x` sends `tasks/cancel` to the server. If the server
+rejects the cancel, the task stays in the list with the reason and `x` can be
+pressed again. When a subagent exits, OpenClaude sends `tasks/cancel` for the
+tasks it started, since nothing remains to receive their completion. If the
+server rejects that cancel, the local task is marked failed and its
+notification is dropped, but the server may keep running it.
+
+The client polls `tasks/get` at the interval the server suggests and also
+listens for `notifications/tasks/status`. A disconnect before the task
+finishes marks the local task failed. When the server reports a task as
+failed or cancelled, OpenClaude also asks for `tasks/result` and, if the server
+returns diagnostic content, saves it to the task output file; otherwise the
+notification and output rely on the server's `statusMessage`. Set
+`CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND` to disable the whole path: the
+tasks capability is then not advertised and every tool call stays synchronous.
+A tool the server marks `execution.taskSupport: "required"` is unavailable
+while the opt-out is set, because the server rejects a plain call to it; tools
+that allow plain calls still run synchronously.

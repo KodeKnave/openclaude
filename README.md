@@ -136,7 +136,7 @@ OpenClaude is also mirrored to Twigpine:
 - Guided provider setup and saved profiles with `/provider`
 - Coding-agent workflows in one place: bash, file tools, grep, glob, agents, tasks, MCP, and web tools
 - A bundled VS Code extension for launch integration and theme support
-- A pixel-art hero companion who fires an arrow every time you press Enter (really — see [Meet your buddy](#meet-your-buddy))
+- A pixel-art hero companion who reacts to what the agent is doing and plays its own signature move when you press Enter, from an arrow to an acorn (see [Meet your buddy](#meet-your-buddy))
 
 ## Quick Start
 
@@ -255,7 +255,33 @@ openclaude ps
 openclaude logs auth-refactor
 openclaude logs auth-refactor -f
 openclaude kill auth-refactor
+openclaude wait auth-refactor --timeout 30m --json
 ```
+
+Wait for one local background session to reach a terminal state, for shell
+scripts and CI jobs. `wait` prints nothing while waiting. Without `--json`
+it prints one line for the terminal outcome (`exited with code 0`,
+`failed with exit code <code>`, `failed after <signal>`, `was killed`, or
+`became stale without an observable child outcome`); with `--json` it prints
+a newline-terminated JSON result (schema version 1) with the keys
+`version`, `id`, `status`, `exitCode`, `signal`, `terminalReason`,
+`finishedAt`, `waitResult`, `error`, and `waitSignal`. If the waiter receives
+SIGINT or SIGTERM while flushing a timeout result, it appends an interrupted
+result. Read the last JSON line as the final outcome. The selector is a
+session ID, session name, or unambiguous ID prefix, resolved once and then
+pinned, so a reused name cannot retarget an active waiter. `--timeout`
+accepts positive integer durations with `ms`, `s`, `m`, or `h` suffixes
+(maximum 2147483647ms); without it, `wait` blocks until the session ends.
+Exit codes are command-owned: 0 for a child exit code of 0; 1 for a failed,
+signalled, killed, or stale child; 2 for invalid arguments, an unknown or
+ambiguous selector, a build with background sessions disabled, or an internal
+wait error (`waitResult`/`error` `internal_error` in JSON); 3 when
+the process state is still unreadable when the timeout boundary is
+classified (after the grace poll); 4 for missing,
+unreadable, malformed, or replaced session metadata; 124 when the wait times
+out without confirming a terminal result; 130 on SIGINT and 143 on SIGTERM to the
+waiting client. There is no `--follow` flag; `openclaude logs <id-or-name>
+-f` remains the log command.
 
 Background sessions are local child processes. OpenClaude does not start a daemon
 or network service, and permission/provider/model/settings flags are passed to
@@ -286,6 +312,19 @@ The command remains a log viewer and does not return the child's exit code.
 `openclaude attach <id-or-name>` currently reports the matching session and
 points to `openclaude logs <id> -f`; full terminal reattach is not implemented
 for local background sessions yet.
+
+`openclaude agents <prompt>` dispatches a background agent session the same way
+`--bg` does, with flags that configure the spawned session:
+
+```bash
+openclaude agents "review the auth module" --model gpt-4o --permission-mode acceptEdits
+openclaude agents "run the test suite" --add-dir ../lib --mcp-config ./mcp.json
+```
+
+Supported dispatch flags: `--add-dir`, `--settings`, `--mcp-config`,
+`--plugin-dir`, `--permission-mode`, `--model`, `--effort`,
+`--dangerously-skip-permissions`, and `-n/--name`. Bare `openclaude agents`
+(with no prompt) still lists configured agents.
 
 ### OpenClaude config cutover
 
@@ -420,25 +459,40 @@ Advanced and source-build guides:
 ## Meet Your Buddy
 
 Run `/buddy` to hatch a companion — a truecolor pixel-art hero who stands
-beside your prompt, idles, blinks, and fires their signature move every time
-you submit a message:
+beside your prompt and plays their signature move when you submit a message
+(each form has its own move). In the full color sprite, its mood follows the
+agent: it thinks while the model streams, gets busy while tools run, hops
+when a turn finishes, celebrates after a long task, flinches when a request
+fails, and dozes off after five quiet minutes. The line-art and one-line
+fallbacks don't show moods.
+
+In terminals that support the kitty graphics protocol (iTerm2 3.6+, kitty,
+Ghostty, WezTerm; not inside tmux or screen) the buddy is drawn as a smooth,
+anti-aliased image about 4 rows tall instead of the pixel sprite. The CLI
+asks the terminal at startup; `/buddy images off` keeps the pixel sprite.
 
 ```
 /buddy                  hatch (first run) or pet your companion
-/buddy set robinhood    the green archer — arrow shot on every Enter
-/buddy set kaio         gold-haired warrior — charges a full-width energy wave
-/buddy set strawhat     stretchy punch that snaps back
+/buddy set twig         the pine marten, OpenClaude's flagship — acorn lob
+/buddy set robin        the green archer — arrow shot on every Enter
+/buddy set nova         little astronaut — charges a full-width energy wave
+/buddy set inky         octopus — long-reach punch that snaps back
 /buddy set merlin       twinkling sparkle stream
 /buddy set kage         spinning shuriken
 /buddy set ember        dragon fire with a real heat gradient
 /buddy set corsair      cannonball with smoke trail
-/buddy name Robin       rename your companion
+/buddy set keynote      leather-jacket stage presenter — tosses a glowing chip
+/buddy dance            a few seconds of dancing
+/buddy images off       always use the pixel sprite (on to undo)
+/buddy name Pip         rename your companion
 /buddy set random       back to your rolled hero
 ```
 
-Companions respect `prefersReducedMotion`, degrade gracefully to line art in
-low-color terminals, and can be silenced with `/buddy mute`. Requires a
-terminal at least 100 columns wide for the full sprite.
+Forms also accept their old ids (`robinhood`, `kaio`, `strawhat`). Companions
+respect `prefersReducedMotion` (no animation or Enter move), degrade gracefully
+to line art in low-color terminals, and can be silenced with `/buddy mute`.
+The full sprite (24 columns × 10 rows) and the Enter move need a terminal at
+least 100 columns wide; narrower terminals show a one-line face.
 
 ## Provider Notes
 

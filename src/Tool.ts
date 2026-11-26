@@ -292,6 +292,7 @@ export type ToolUseContext = {
   ) => void
   setConversationId?: (id: UUID) => void
   agentId?: AgentId // Only set for subagents; use getSessionId() for session ID. Hooks use this to distinguish subagent calls.
+  parentAgentId?: AgentId | string // The agentId of the spawning context, or the session ID when spawned from the main thread.
   /** Private query-turn identity, preserved by tool-context copies. */
   doomLoopKey?: object
   /** Last submitted transcript for this producer; undefined for other IDs. */
@@ -508,6 +509,13 @@ export type Tool<
   isOpenWorld?(input: z.infer<Input>): boolean
   requiresUserInteraction?(): boolean
   isMcp?: boolean
+  /**
+   * True only for the local OAuth recovery tool created by
+   * createMcpAuthTool. A remote server can expose its own tool named
+   * `authenticate` with the same qualified name and owner metadata, so
+   * name alone cannot tell them apart — this marker can.
+   */
+  isMcpAuthTool?: boolean
   isLsp?: boolean
   /**
    * When true, this tool is deferred (sent with defer_loading: true) and requires
