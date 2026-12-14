@@ -13,6 +13,7 @@ import {
 } from '../../test/sharedMutationLock.js'
 import type { Message } from '../../types/message.js'
 import { createCompactBoundaryMessage } from '../../utils/messages/systemFactories.js'
+import type { AutoCompactTrackingState } from './autoCompact.js'
 
 const nonce = `${Date.now()}-${Math.random()}`
 const realConfig = {
@@ -40,6 +41,8 @@ let hasSharedMutationLock = false
 
 type ImportAutoCompactOptions = {
   autoCompactEnabled?: boolean
+  // Read on every getGlobalConfig() call, so mutations apply mid-session.
+  configOverrides?: { autoCompactTokenPercent?: unknown }
   compactConversation?: ReturnType<typeof mock>
   trySessionMemoryCompaction?: ReturnType<typeof mock>
 }
@@ -54,6 +57,7 @@ async function importAutoCompact(options: ImportAutoCompactOptions = {}) {
     ...realConfig,
     getGlobalConfig: () => ({
       autoCompactEnabled: options.autoCompactEnabled ?? true,
+      ...options.configOverrides,
     }),
   }))
   if (options.compactConversation) {
@@ -73,17 +77,17 @@ async function importAutoCompact(options: ImportAutoCompactOptions = {}) {
 }
 
 const SAVED_ENV = {
-  CLAUDE_CODE_USE_OPENAI: process.env.CLAUDE_CODE_USE_OPENAI,
-  CLAUDE_CODE_USE_GEMINI: process.env.CLAUDE_CODE_USE_GEMINI,
-  CLAUDE_CODE_USE_MISTRAL: process.env.CLAUDE_CODE_USE_MISTRAL,
-  CLAUDE_CODE_USE_GITHUB: process.env.CLAUDE_CODE_USE_GITHUB,
-  CLAUDE_CODE_USE_BEDROCK: process.env.CLAUDE_CODE_USE_BEDROCK,
-  CLAUDE_CODE_USE_VERTEX: process.env.CLAUDE_CODE_USE_VERTEX,
-  CLAUDE_CODE_USE_FOUNDRY: process.env.CLAUDE_CODE_USE_FOUNDRY,
-  CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED:
-    process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED,
-  CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID:
-    process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID,
+  OPENCLAUDE_USE_OPENAI: process.env.OPENCLAUDE_USE_OPENAI,
+  OPENCLAUDE_USE_GEMINI: process.env.OPENCLAUDE_USE_GEMINI,
+  OPENCLAUDE_USE_MISTRAL: process.env.OPENCLAUDE_USE_MISTRAL,
+  OPENCLAUDE_USE_GITHUB: process.env.OPENCLAUDE_USE_GITHUB,
+  OPENCLAUDE_USE_BEDROCK: process.env.OPENCLAUDE_USE_BEDROCK,
+  OPENCLAUDE_USE_VERTEX: process.env.OPENCLAUDE_USE_VERTEX,
+  OPENCLAUDE_USE_FOUNDRY: process.env.OPENCLAUDE_USE_FOUNDRY,
+  OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED:
+    process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED,
+  OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID:
+    process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID,
   MINIMAX_API_KEY: process.env.MINIMAX_API_KEY,
   XAI_API_KEY: process.env.XAI_API_KEY,
   OPENAI_API_KEY: process.env.OPENAI_API_KEY,
@@ -94,14 +98,14 @@ const SAVED_ENV = {
   ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
   ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL,
   USER_TYPE: process.env.USER_TYPE,
-  CLAUDE_CODE_MAX_CONTEXT_TOKENS:
-    process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,
-  CLAUDE_CODE_AUTO_COMPACT_WINDOW:
-    process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
-  CLAUDE_CODE_MAX_OUTPUT_TOKENS:
-    process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,
-  CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:
-    process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE,
+  OPENCLAUDE_MAX_CONTEXT_TOKENS:
+    process.env.OPENCLAUDE_MAX_CONTEXT_TOKENS,
+  OPENCLAUDE_AUTO_COMPACT_WINDOW:
+    process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW,
+  OPENCLAUDE_MAX_OUTPUT_TOKENS:
+    process.env.OPENCLAUDE_MAX_OUTPUT_TOKENS,
+  OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE:
+    process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE,
   OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS:
     process.env.OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS,
   DISABLE_COMPACT: process.env.DISABLE_COMPACT,
@@ -124,9 +128,9 @@ beforeEach(async () => {
   try {
     delete process.env.DISABLE_COMPACT
     delete process.env.DISABLE_AUTO_COMPACT
-    delete process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS
-    delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
-    delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
+    delete process.env.OPENCLAUDE_MAX_CONTEXT_TOKENS
+    delete process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW
+    delete process.env.OPENCLAUDE_MAX_OUTPUT_TOKENS
     delete process.env.USER_TYPE
   } catch (error) {
     releaseSharedMutationLock()
@@ -171,6 +175,26 @@ function overThresholdMessages(): Message[] {
 
 function underThresholdMessages(): Message[] {
   return [userMessage('small conversation')]
+}
+
+function assistantMessageWithUsage(tokens: number): Message {
+  return {
+    type: 'assistant',
+    uuid: `test-usage-${tokens}` as Message['uuid'],
+    timestamp: new Date().toISOString(),
+    message: {
+      id: 'msg-with-usage',
+      role: 'assistant',
+      model: 'test-model',
+      content: [{ type: 'text', text: 'ok' }],
+      usage: {
+        input_tokens: tokens,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+      },
+    },
+  } as Message
 }
 
 function toolUseContext() {
@@ -226,7 +250,7 @@ describe('getEffectiveContextWindowSize', () => {
     // summary reservation is 8k and the floor is 8k + 13k = 21k. With cap
     // disabled it's 20k + 13k = 33k. Assert the worst case so the test is
     // stable regardless of flag state in CI vs local.
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     try {
       const effective = getEffectiveContextWindowSize('some-unknown-3p-model')
       expect(effective).toBeGreaterThan(0)
@@ -241,14 +265,14 @@ describe('getEffectiveContextWindowSize', () => {
 
   test('uses MiniMax M2 context and output metadata for compact budget', async () => {
     const { getEffectiveContextWindowSize } = await importAutoCompact()
-    delete process.env.CLAUDE_CODE_USE_GEMINI
-    delete process.env.CLAUDE_CODE_USE_MISTRAL
-    delete process.env.CLAUDE_CODE_USE_GITHUB
-    delete process.env.CLAUDE_CODE_USE_BEDROCK
-    delete process.env.CLAUDE_CODE_USE_VERTEX
-    delete process.env.CLAUDE_CODE_USE_FOUNDRY
-    delete process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED
-    delete process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID
+    delete process.env.OPENCLAUDE_USE_GEMINI
+    delete process.env.OPENCLAUDE_USE_MISTRAL
+    delete process.env.OPENCLAUDE_USE_GITHUB
+    delete process.env.OPENCLAUDE_USE_BEDROCK
+    delete process.env.OPENCLAUDE_USE_VERTEX
+    delete process.env.OPENCLAUDE_USE_FOUNDRY
+    delete process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED
+    delete process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID
     delete process.env.XAI_API_KEY
     delete process.env.OPENAI_BASE_URL
     delete process.env.OPENAI_API_BASE
@@ -256,10 +280,10 @@ describe('getEffectiveContextWindowSize', () => {
     delete process.env.ANTHROPIC_BASE_URL
     delete process.env.ANTHROPIC_MODEL
     delete process.env.USER_TYPE
-    delete process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS
-    delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
-    delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    delete process.env.OPENCLAUDE_MAX_CONTEXT_TOKENS
+    delete process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW
+    delete process.env.OPENCLAUDE_MAX_OUTPUT_TOKENS
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_API_KEY = 'ambient-openai-key'
     process.env.MINIMAX_API_KEY = 'minimax-test'
     process.env.OPENAI_MODEL = 'MiniMax-M2.7'
@@ -278,7 +302,7 @@ describe('getEffectiveContextWindowSize', () => {
 
   test('uses explicit route runtime limits instead of ambient provider state', async () => {
     const { getEffectiveContextWindowSize } = await importAutoCompact()
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
     process.env.OPENAI_MODEL = 'gpt-4o'
 
@@ -291,7 +315,7 @@ describe('getEffectiveContextWindowSize', () => {
   test('keeps internal context caps above explicit route runtime limits', async () => {
     const { getEffectiveContextWindowSize } = await importAutoCompact()
     process.env.USER_TYPE = 'ant'
-    process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = '100000'
+    process.env.OPENCLAUDE_MAX_CONTEXT_TOKENS = '100000'
 
     expect(getEffectiveContextWindowSize('k3-256k', {
       contextWindow: 262_144,
@@ -323,7 +347,7 @@ describe('getAutoCompactThreshold', () => {
 
   test('never returns negative threshold even for unknown 3P models (issue #635)', async () => {
     const { getAutoCompactThreshold } = await importAutoCompact()
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     try {
       const threshold = getAutoCompactThreshold('some-unknown-3p-model')
       expect(threshold).toBeGreaterThan(0)
@@ -333,8 +357,8 @@ describe('getAutoCompactThreshold', () => {
   })
 
   test('keeps the floor buffer for constrained context windows', async () => {
-    process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '30000'
-    process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = '20000'
+    process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW = '30000'
+    process.env.OPENCLAUDE_MAX_OUTPUT_TOKENS = '20000'
     const { getAutoCompactThreshold } = await importAutoCompact()
 
     // The effective window is floor-raised to 33k in this configuration.
@@ -344,8 +368,8 @@ describe('getAutoCompactThreshold', () => {
 
   test('internal context cap keeps precedence over session override and auto-compact cap', async () => {
     process.env.USER_TYPE = 'ant'
-    process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = '200000'
-    process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '100000'
+    process.env.OPENCLAUDE_MAX_CONTEXT_TOKENS = '200000'
+    process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW = '100000'
     realContext.setSessionContextWindowOverride('claude-sonnet-4', 1_000_000)
     const { getEffectiveContextWindowSize, getAutoCompactThreshold } =
       await importAutoCompact()
@@ -355,14 +379,14 @@ describe('getAutoCompactThreshold', () => {
       expect(getAutoCompactThreshold('claude-sonnet-4')).toBe(50_000)
     } finally {
       realContext.clearSessionContextWindowOverride('claude-sonnet-4')
-      delete process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS
+      delete process.env.OPENCLAUDE_MAX_CONTEXT_TOKENS
     }
   })
 
   test('session context-window override immediately updates auto-compact threshold', async () => {
-    process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '100000'
-    process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = '20000'
-    delete process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+    process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW = '100000'
+    process.env.OPENCLAUDE_MAX_OUTPUT_TOKENS = '20000'
+    delete process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE
     const { getAutoCompactThreshold, getEffectiveContextWindowSize } =
       await importAutoCompact()
 
@@ -378,7 +402,7 @@ describe('getAutoCompactThreshold', () => {
   })
 
   test('keeps compaction and warning thresholds usable across mid-sized windows', async () => {
-    process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '64000'
+    process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW = '64000'
     const { calculateTokenWarningState, getAutoCompactThreshold } =
       await importAutoCompact()
 
@@ -393,12 +417,90 @@ describe('getAutoCompactThreshold', () => {
   test('does not lower the threshold when a configured window grows', async () => {
     const { getAutoCompactThreshold } = await importAutoCompact()
 
-    process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '62999'
+    process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW = '62999'
     const smallerWindowThreshold = getAutoCompactThreshold('claude-sonnet-4')
-    process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '63000'
+    process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW = '63000'
     const largerWindowThreshold = getAutoCompactThreshold('claude-sonnet-4')
 
     expect(largerWindowThreshold).toBeGreaterThanOrEqual(smallerWindowThreshold)
+  })
+})
+
+describe('getAutoCompactThreshold token-percent setting (#2300)', () => {
+  // Effective context 100k (120k window minus the 20k output reservation);
+  // the normal buffer-based threshold is 70k.
+  beforeEach(() => {
+    process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW = '120000'
+    process.env.OPENCLAUDE_MAX_OUTPUT_TOKENS = '20000'
+    delete process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+  })
+
+  test('applies a saved percentage of effective context', async () => {
+    const { getAutoCompactThreshold, getEffectiveContextWindowSize } =
+      await importAutoCompact({
+        configOverrides: { autoCompactTokenPercent: 50 },
+      })
+
+    expect(getEffectiveContextWindowSize('claude-sonnet-4')).toBe(100_000)
+    expect(getAutoCompactThreshold('claude-sonnet-4')).toBe(50_000)
+  })
+
+  test('is earlier-only: a high percentage keeps the normal threshold', async () => {
+    const { getAutoCompactThreshold } = await importAutoCompact({
+      configOverrides: { autoCompactTokenPercent: 95 },
+    })
+
+    expect(getAutoCompactThreshold('claude-sonnet-4')).toBe(70_000)
+  })
+
+  test('a saved percentage takes precedence over the environment override', async () => {
+    process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '40'
+    const { getAutoCompactThreshold } = await importAutoCompact({
+      configOverrides: { autoCompactTokenPercent: 60 },
+    })
+
+    expect(getAutoCompactThreshold('claude-sonnet-4')).toBe(60_000)
+  })
+
+  test('without a saved value, the environment override and default are unchanged', async () => {
+    const { getAutoCompactThreshold } = await importAutoCompact()
+
+    expect(getAutoCompactThreshold('claude-sonnet-4')).toBe(70_000)
+    process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '40'
+    expect(getAutoCompactThreshold('claude-sonnet-4')).toBe(40_000)
+  })
+
+  test('ignores invalid saved values and defers to the environment', async () => {
+    process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '40'
+    const configOverrides: { autoCompactTokenPercent?: unknown } = {}
+    const { getAutoCompactThreshold } = await importAutoCompact({
+      configOverrides,
+    })
+
+    for (const invalid of [0, 100, 150, 7.5, 'abc', null]) {
+      configOverrides.autoCompactTokenPercent = invalid
+      expect(getAutoCompactThreshold('claude-sonnet-4')).toBe(40_000)
+    }
+  })
+
+  test('changes apply to subsequent decisions in the same session', async () => {
+    const configOverrides: { autoCompactTokenPercent?: unknown } = {
+      autoCompactTokenPercent: 50,
+    }
+    const { getAutoCompactThreshold, calculateTokenWarningState } =
+      await importAutoCompact({ configOverrides })
+
+    expect(
+      calculateTokenWarningState(55_000, 'claude-sonnet-4')
+        .isAboveAutoCompactThreshold,
+    ).toBe(true)
+
+    configOverrides.autoCompactTokenPercent = undefined
+    expect(getAutoCompactThreshold('claude-sonnet-4')).toBe(70_000)
+    expect(
+      calculateTokenWarningState(55_000, 'claude-sonnet-4')
+        .isAboveAutoCompactThreshold,
+    ).toBe(false)
   })
 })
 
@@ -634,7 +736,7 @@ describe('resolveAutoCompactCircuitBreakerState', () => {
 
 describe('autoCompactIfNeeded circuit breaker', () => {
   beforeEach(() => {
-    process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '1'
+    process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '1'
     process.env.OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS = '15000'
   })
 
@@ -742,7 +844,7 @@ describe('autoCompactIfNeeded circuit breaker', () => {
       trySessionMemoryCompaction,
     })
 
-    const messages = underThresholdMessages()
+    const messages = overThresholdMessages()
     const result = await autoCompactIfNeeded(
       messages,
       toolUseContext(),
@@ -863,7 +965,7 @@ describe('autoCompactIfNeeded circuit breaker', () => {
       trySessionMemoryCompaction,
     })
 
-    const messages = underThresholdMessages()
+    const messages = overThresholdMessages()
     const result = await autoCompactIfNeeded(
       messages,
       toolUseContext(),
@@ -1085,5 +1187,297 @@ describe('autoCompactIfNeeded circuit breaker', () => {
     expect(result.circuitBreakerActive).toBe(false)
     expect(result.consecutiveFailures).toBe(0)
     expect(result.nextRetryAtMs).toBeUndefined()
+  })
+})
+
+describe('low-usage compaction guards (#2303)', () => {
+  beforeEach(() => {
+    process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '1'
+  })
+
+  test('defers message-count compaction while token usage is low', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const messages = underThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'message-count',
+      },
+    )
+
+    expect(compactConversation).not.toHaveBeenCalled()
+    expect(trySessionMemoryCompaction).not.toHaveBeenCalled()
+    expect(result.wasCompacted).toBe(false)
+    expect(result.messageCountCompactionDeferred).toBe(true)
+  })
+
+  test('allows message-count compaction once token pressure is meaningful', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const messages = overThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'message-count',
+      },
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(true)
+  })
+
+  test('skips proactive compaction on fallback capacity but keeps overflow recovery', async () => {
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const {
+      autoCompactIfNeeded,
+      hasUnknownContextWindow,
+    } =
+      await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+    expect(hasUnknownContextWindow('glm-5.3')).toBe(true)
+
+    const messages = overThresholdMessages()
+    const unknownModelContext = {
+      agentId: undefined,
+      options: { mainLoopModel: 'glm-5.3' },
+    } as never
+
+    const proactive = await autoCompactIfNeeded(
+      messages,
+      unknownModelContext,
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      { compacted: false, turnCounter: 0, turnId: 'turn' },
+    )
+    expect(compactConversation).not.toHaveBeenCalled()
+    expect(proactive.wasCompacted).toBe(false)
+
+    const overflow = await autoCompactIfNeeded(
+      messages,
+      unknownModelContext,
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'context-overflow',
+      },
+    )
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(overflow.wasCompacted).toBe(true)
+  })
+
+  test('fallback-capacity deferral preserves overflow failure history', async () => {
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const messages = underThresholdMessages()
+    const unknownModelContext = {
+      agentId: undefined,
+      options: { mainLoopModel: 'glm-5.3' },
+    } as never
+    const lastFailureAtMs = Date.now() - 5_000
+    const nextRetryAtMs = Date.now() + 60_000
+    const result = await autoCompactIfNeeded(
+      messages,
+      unknownModelContext,
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        consecutiveFailures: 2,
+        lastFailureAtMs,
+        nextRetryAtMs,
+      },
+    )
+
+    expect(compactConversation).not.toHaveBeenCalled()
+    expect(result.wasCompacted).toBe(false)
+    expect(result.consecutiveFailures).toBe(2)
+    expect(result.lastFailureAtMs).toBe(lastFailureAtMs)
+    expect(result.nextRetryAtMs).toBe(nextRetryAtMs)
+  })
+
+  test('defers consecutive compactions until enough turns have passed', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded, MIN_TURNS_BETWEEN_AUTOCOMPACTS } =
+      await importAutoCompact({
+        compactConversation,
+        trySessionMemoryCompaction,
+      })
+
+    const messages = overThresholdMessages()
+
+    const tooSoon = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: true,
+        turnCounter: MIN_TURNS_BETWEEN_AUTOCOMPACTS - 1,
+        turnId: 'turn',
+        forceReason: 'message-count',
+      },
+    )
+    expect(compactConversation).not.toHaveBeenCalled()
+    expect(tooSoon.wasCompacted).toBe(false)
+    expect(tooSoon.messageCountCompactionDeferred).toBe(true)
+
+    const allowed = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: true,
+        turnCounter: MIN_TURNS_BETWEEN_AUTOCOMPACTS,
+        turnId: 'turn',
+      },
+    )
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(allowed.wasCompacted).toBe(true)
+  })
+
+  test('provider overflow bypasses the post-compaction turn guard', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const messages = overThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      {
+        compacted: true,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'context-overflow',
+      },
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(true)
+  })
+
+  test('hard-cap force stays outside the message-count token gate', async () => {
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const { autoCompactIfNeeded } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const tracking: AutoCompactTrackingState = {
+      compacted: false,
+      turnCounter: 0,
+      turnId: 'turn',
+      forceReason: 'message-count',
+      hardCapForced: true,
+    }
+    const messages = underThresholdMessages()
+    const result = await autoCompactIfNeeded(
+      messages,
+      toolUseContext(),
+      cacheSafeParams(messages),
+      'repl_main_thread',
+      tracking,
+    )
+
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(result.wasCompacted).toBe(true)
+    expect(tracking.hardCapForced).toBeUndefined()
+  })
+
+  test('message-count gate uses the ratio boundary, not the full threshold', async () => {
+    delete process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+    delete process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW
+    const compactConversation = mock(async () => compactResult())
+    const trySessionMemoryCompaction = mock(async () => null)
+    const {
+      autoCompactIfNeeded,
+      getAutoCompactThreshold,
+      MESSAGE_COUNT_COMPACTION_MIN_TOKEN_RATIO,
+    } = await importAutoCompact({
+      compactConversation,
+      trySessionMemoryCompaction,
+    })
+
+    const threshold = getAutoCompactThreshold('claude-sonnet-4')
+    const guard = Math.floor(threshold * MESSAGE_COUNT_COMPACTION_MIN_TOKEN_RATIO)
+    expect(guard).toBeLessThan(threshold)
+
+    const params = cacheSafeParams([])
+    const below = await autoCompactIfNeeded(
+      [assistantMessageWithUsage(guard - 1)],
+      toolUseContext(),
+      params,
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'message-count',
+      },
+    )
+    expect(compactConversation).not.toHaveBeenCalled()
+    expect(below.wasCompacted).toBe(false)
+
+    const atGuard = await autoCompactIfNeeded(
+      [assistantMessageWithUsage(guard)],
+      toolUseContext(),
+      params,
+      'repl_main_thread',
+      {
+        compacted: false,
+        turnCounter: 0,
+        turnId: 'turn',
+        forceReason: 'message-count',
+      },
+    )
+    expect(compactConversation).toHaveBeenCalledTimes(1)
+    expect(atGuard.wasCompacted).toBe(true)
   })
 })

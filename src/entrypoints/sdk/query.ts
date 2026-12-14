@@ -8,6 +8,7 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import { randomUUID, type UUID } from 'crypto'
 import { dirname } from 'path'
+import { canonicalizeEnvEntries } from '../../utils/envRebrand.js'
 import { QueryEngine } from '../../QueryEngine.js'
 import {
   getDefaultAppState,
@@ -62,6 +63,7 @@ import {
   releaseMcpClientSetupReservation,
 } from '../../services/mcp/client.js'
 import {
+  SDK_TOOL_POOL_OPTIONS,
   acquireEnvMutex,
   releaseEnvMutex,
   type SDKMessage,
@@ -83,8 +85,10 @@ import {
   type PermissionTarget,
 } from './permissions.js'
 import {
+  CodeModeTranscriptCompatibilityError,
+  enforceSdkCodeModeTranscriptCompatibility,
   listSessions,
-  forkSession,
+  forkSessionForQuery,
 } from './sessions.js'
 import {
   parseJsonlEntries as parseJsonlLines,
@@ -253,10 +257,12 @@ async function loadAndInjectSessionMessages(
   let entries: JsonlEntry[]
   let preservedSegment: { headUuid: string; tailUuid: string; anchorUuid: string } | null = null
   let boundaryIndex = -1
+  let preBoundaryEndOffset = 0
 
   const { size: fileSize } = await stat(resolved.filePath)
   if (fileSize > SKIP_PRECOMPACT_THRESHOLD) {
     const scan = await readTranscriptForLoad(resolved.filePath, fileSize)
+    preBoundaryEndOffset = scan.boundaryStartOffset
     entries = parseJsonlLines(scan.postBoundaryBuf.toString('utf8'))
     // For large files, scan.hasPreservedSegment indicates preserved content exists
     // but we need to find the actual segment metadata in the post-boundary entries
@@ -269,6 +275,13 @@ async function loadAndInjectSessionMessages(
     preservedSegment = boundary.preservedSegment
     boundaryIndex = boundary.index
   }
+
+  await enforceSdkCodeModeTranscriptCompatibility({
+    filePath: resolved.filePath,
+    entries,
+    sessionId,
+    preBoundaryEndOffset,
+  })
 
   // Step 2: Index ALL non-sidechain entries by UUID (user, assistant, system, etc.)
   // This matches CLI's loadTranscriptFile() which indexes the full transcript chain.
@@ -594,33 +607,6 @@ class QueryImpl implements Query {
           },
         )
         const mergedAgentDefs = mergeSdkUserAgents(agentDefs, userAgents)
-        if (mergedAgentDefs.activeAgents.length > 0) {
-          self.appStateStore.setState(prev => ({
-            ...prev,
-            agentDefinitions: mergedAgentDefs,
-          }))
-          try {
-            self.engine.injectAgents(mergedAgentDefs.activeAgents)
-          } catch (err) {
-            // Agent injection failed — continue without agents but emit failure event
-            const errorMessage = err instanceof Error ? err.message : String(err)
-            console.warn('SDK: agent injection failed:', errorMessage)
-            self.appStateStore.setState(prev => ({
-              ...prev,
-              agentDefinitions: { activeAgents: [], allAgents: [] },
-            }))
-            self.pushAgentFailure({
-              type: 'agent_load_failure',
-              stage: 'injection',
-              error_message: errorMessage,
-            })
-          }
-        } else {
-          self.appStateStore.setState(prev => ({
-            ...prev,
-            agentDefinitions: mergedAgentDefs,
-          }))
-        }
 
         let envMutexAcquired = false
         let acceptingCredentialWork = true
@@ -691,7 +677,7 @@ class QueryImpl implements Query {
                   }
                 }
                 if (mcpTools.length > 0) {
-                  self.engine.updateTools(assembleToolPool(self.permissionContext, mcpTools))
+                  self.engine.updateTools(assembleToolPool(self.permissionContext, mcpTools, SDK_TOOL_POOL_OPTIONS))
                 }
               }
             } catch (err) {
@@ -720,7 +706,7 @@ class QueryImpl implements Query {
             }
           } else if (self.shouldFork && self._sessionId) {
             try {
-              const forkResult = await forkSession(self._sessionId, {
+              const forkResult = await forkSessionForQuery(self._sessionId, {
                 dir: self.cwd,
                 ...(self.resumeSessionAt
                   ? { upToMessageId: self.resumeSessionAt }
@@ -733,7 +719,8 @@ class QueryImpl implements Query {
               } else {
                 effectiveSessionId = undefined
               }
-            } catch {
+            } catch (error) {
+              if (error instanceof CodeModeTranscriptCompatibilityError) throw error
               effectiveSessionId = undefined
             }
           } else if (self._sessionId) {
@@ -744,6 +731,35 @@ class QueryImpl implements Query {
               // Session file not found — preserve constructor UUID for fresh session
               effectiveSessionId = self._sessionId
             }
+          }
+
+          // Inject agents after resume validation, using the direct SDK pool.
+          if (mergedAgentDefs.activeAgents.length > 0) {
+            self.appStateStore.setState(prev => ({
+              ...prev,
+              agentDefinitions: mergedAgentDefs,
+            }))
+            try {
+              self.engine.injectAgents(mergedAgentDefs.activeAgents)
+            } catch (err) {
+              // Agent injection failed, so continue without agents but emit a failure event
+              const errorMessage = err instanceof Error ? err.message : String(err)
+              console.warn('SDK: agent injection failed:', errorMessage)
+              self.appStateStore.setState(prev => ({
+                ...prev,
+                agentDefinitions: { activeAgents: [], allAgents: [] },
+              }))
+              self.pushAgentFailure({
+                type: 'agent_load_failure',
+                stage: 'injection',
+                error_message: errorMessage,
+              })
+            }
+          } else {
+            self.appStateStore.setState(prev => ({
+              ...prev,
+              agentDefinitions: mergedAgentDefs,
+            }))
           }
 
           // Switch session for transcript writes using the resolved transcript dir
@@ -839,7 +855,7 @@ class QueryImpl implements Query {
       toolPermissionContext: newPermissionContext,
     }))
     // Refresh the engine's tool list to reflect new permissions
-    const updatedTools = assembleToolPool(newPermissionContext, this.sdkMcpTools)
+    const updatedTools = assembleToolPool(newPermissionContext, this.sdkMcpTools, SDK_TOOL_POOL_OPTIONS)
     this.engine.updateTools(updatedTools)
   }
 
@@ -1161,6 +1177,8 @@ export function query(params: {
   // (Claude SDK convention: { FOO: undefined } means "unset inherited FOO")
   const rawEnvOverrides = options.env ?? settings?.env
   const envOverrides: Record<string, string | undefined> | undefined = rawEnvOverrides
+    ? Object.fromEntries(canonicalizeEnvEntries(Object.entries(rawEnvOverrides)))
+    : undefined
 
   // Ensure init() has been called (memoized, safe to call multiple times).
   // We fire-and-forget the init promise — QueryEngine.submitMessage() will
@@ -1195,7 +1213,7 @@ export function query(params: {
   const appStateStore = createStore<AppState>(stateWithPermissions)
 
   // Get tools filtered by permission context
-  const tools = getTools(permissionContext)
+  const tools = getTools(permissionContext, SDK_TOOL_POOL_OPTIONS)
 
   // Create file state cache
   const readFileCache = createFileStateCacheWithSizeLimit(100)

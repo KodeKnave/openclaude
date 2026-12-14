@@ -347,6 +347,17 @@ export const PROVIDER_PRESET_MANIFEST = [
     ]
   },
   {
+    "preset": "rapid-mlx",
+    "routeKind": "gateway",
+    "routeId": "rapid-mlx",
+    "vendorId": "openai",
+    "gatewayId": "rapid-mlx",
+    "description": "Local Rapid-MLX endpoint",
+    "modelEnvVars": [
+      "OPENAI_MODEL"
+    ]
+  },
+  {
     "preset": "longcat",
     "routeKind": "vendor",
     "routeId": "longcat",
@@ -460,7 +471,7 @@ export const PROVIDER_PRESET_MANIFEST = [
     "routeId": "opencode-go",
     "vendorId": "openai",
     "gatewayId": "opencode-go",
-    "description": "OpenCode Go - $10/mo subscription for open models (13 models)",
+    "description": "OpenCode Go - $10/mo subscription for open models",
     "apiKeyEnvVars": [
       "OPENCODE_API_KEY"
     ],
@@ -524,6 +535,17 @@ export const PROVIDER_PRESET_MANIFEST = [
     "description": "Runcrate gateway",
     "apiKeyEnvVars": [
       "RUNCRATE_API_KEY"
+    ]
+  },
+  {
+    "preset": "straitly",
+    "routeKind": "gateway",
+    "routeId": "straitly",
+    "vendorId": "openai",
+    "gatewayId": "straitly",
+    "description": "Straitly OpenAI-compatible gateway",
+    "apiKeyEnvVars": [
+      "STRAITLY_API_KEY"
     ]
   },
   {
@@ -687,6 +709,7 @@ export const ORDERED_PROVIDER_PRESETS = [
   "lmstudio",
   "atomic-chat",
   "ollama",
+  "rapid-mlx",
   "longcat",
   "merge-gateway",
   "minimax",
@@ -702,6 +725,7 @@ export const ORDERED_PROVIDER_PRESETS = [
   "orcarouter",
   "requesty",
   "runcrate",
+  "straitly",
   "together",
   "venice",
   "xai",

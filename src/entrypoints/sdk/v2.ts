@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'crypto'
 import { dirname } from 'path'
+import { canonicalizeEnvEntries } from '../../utils/envRebrand.js'
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
 import { QueryEngine } from '../../QueryEngine.js'
 import {
@@ -94,6 +95,7 @@ import type {
   SDKPermissionRequestMessage,
 } from './shared.js'
 import {
+  SDK_TOOL_POOL_OPTIONS,
   acquireEnvMutex,
   assertValidSessionId,
   mapMessageToSDK,
@@ -116,6 +118,7 @@ import {
   buildConversationChain as buildChain,
   stripExtraFields as stripChainFields,
 } from './transcript.js'
+import { enforceSdkCodeModeTranscriptCompatibility } from './sessions.js'
 import {
   buildSdkUserAgents,
   mergeSdkUserAgents,
@@ -387,6 +390,12 @@ class SDKSessionImpl implements SDKSession {
   private mcpConnected = false
   /** In-flight MCP connect, shared by the first turn and pre-turn auth. */
   private mcpConnectPromise: Promise<boolean> | null = null
+  /**
+   * Identity of the attempt stored in `mcpConnectPromise`. The promise
+   * itself is not compared: a settled attempt clears the slot only when
+   * this object is still the current one.
+   */
+  private mcpConnectAttempt: object | null = null
   /** The session's current MCP tools, for rebuilding the pool after a reconnect. */
   private mcpTools: Tool[] = []
   /** In-flight OAuth flows, one per server — a newer call supersedes the old. */
@@ -468,7 +477,7 @@ class SDKSessionImpl implements SDKSession {
     // be set and never restored. Reading the host's object before the lock
     // also means a throwing getter cannot leave the mutex held: nothing has
     // been taken yet.
-    const entries = Object.entries(overrides)
+    const entries = canonicalizeEnvEntries(Object.entries(overrides))
     if (entries.length === 0) return null
     await acquireEnvMutex()
     // Null-prototype: `__proto__` is a variable name like any other here, and
@@ -481,12 +490,12 @@ class SDKSessionImpl implements SDKSession {
       const keys = new Set([
         ...entries.map(([key]) => key),
         'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL',
-        'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_USE_OPENAI',
+        'ANTHROPIC_CUSTOM_HEADERS', 'OPENCLAUDE_USE_OPENAI',
         'OPENAI_API_KEY', 'OPENAI_API_KEYS', 'OPENAI_BASE_URL', 'OPENAI_MODEL',
         'OPENAI_API_FORMAT', 'OPENAI_AZURE_STYLE', 'OPENAI_AUTH_HEADER',
         'OPENAI_AUTH_SCHEME', 'OPENAI_AUTH_HEADER_VALUE',
         'GEMINI_ACCESS_TOKEN', 'GITHUB_TOKEN', 'GITHUB_COPILOT_KEY',
-        'CLAUDE_CODE_GITHUB_TOKEN_HYDRATED',
+        'OPENCLAUDE_GITHUB_TOKEN_HYDRATED',
       ])
       for (const key of keys) {
         snapshot[key] = Object.hasOwn(process.env, key) ? process.env[key] : undefined
@@ -874,16 +883,20 @@ class SDKSessionImpl implements SDKSession {
       if (this.mcpConnected) return !this.closed
       const existing = this.mcpConnectPromise
       if (existing) return existing
+      const attempt = {}
       const promise = this.connectMcpServersOnce()
+      this.mcpConnectAttempt = attempt
       this.mcpConnectPromise = promise
       try {
         return await promise
       } finally {
-        // Identity, not value: the promise is already awaited above, so
-        // this only clears the slot when it still holds this attempt —
-        // a later caller may have installed a newer one (CodeQL alert
-        // 495, "Missing await", is a false positive here).
-        if (this.mcpConnectPromise === promise) this.mcpConnectPromise = null
+        // A newer attempt may have replaced the slot before this one
+        // settled. Compare the attempt object, not the promise, and
+        // clear only the slot that still belongs to this attempt.
+        if (this.mcpConnectAttempt === attempt) {
+          this.mcpConnectPromise = null
+          this.mcpConnectAttempt = null
+        }
       }
     }
     return setupScope ? resumeIn(setupScope, runConnect) : runConnect()
@@ -978,7 +991,7 @@ class SDKSessionImpl implements SDKSession {
       }
       if (mcpTools.length > 0) {
         const permissionContext = this.appStateStore.getState().toolPermissionContext
-        this.engine.updateTools(assembleToolPool(permissionContext, mcpTools))
+        this.engine.updateTools(assembleToolPool(permissionContext, mcpTools, SDK_TOOL_POOL_OPTIONS))
       }
       this.mcpTools = mcpTools
     } catch (err) {
@@ -1300,7 +1313,7 @@ class SDKSessionImpl implements SDKSession {
             ...this.mcpTools.filter(tool => !ownsServerTool(tool)),
             ...result.tools,
           ]
-          assembledPool = assembleToolPool(permissionContext, nextTools)
+          assembledPool = assembleToolPool(permissionContext, nextTools, SDK_TOOL_POOL_OPTIONS)
           this.engine.updateTools(assembledPool)
           this.mcpTools = nextTools
         } else if (result.client.type === 'failed') {
@@ -1308,7 +1321,7 @@ class SDKSessionImpl implements SDKSession {
           // needs auth keeps its authenticate tool (below), so the host or
           // the model can try again.
           const nextTools = this.mcpTools.filter(tool => !ownsServerTool(tool))
-          this.engine.updateTools(assembleToolPool(permissionContext, nextTools))
+          this.engine.updateTools(assembleToolPool(permissionContext, nextTools, SDK_TOOL_POOL_OPTIONS))
           this.mcpTools = nextTools
         } else if (result.client.type === 'needs-auth') {
           // The server was connected before, so the pool still holds its
@@ -1343,7 +1356,7 @@ class SDKSessionImpl implements SDKSession {
               ...this.mcpTools.filter(tool => !ownsServerTool(tool)),
               authTool,
             ]
-            this.engine.updateTools(assembleToolPool(permissionContext, nextTools))
+            this.engine.updateTools(assembleToolPool(permissionContext, nextTools, SDK_TOOL_POOL_OPTIONS))
             this.mcpTools = nextTools
           }
         }
@@ -1492,6 +1505,7 @@ class SDKSessionImpl implements SDKSession {
         ? (assembledPool ?? assembleToolPool(
             this.appStateStore.getState().toolPermissionContext,
             this.mcpTools,
+            SDK_TOOL_POOL_OPTIONS,
           )).filter(tool => tool.mcpInfo?.serverName === name)
         : []
     return {
@@ -1575,7 +1589,7 @@ function createEngineFromOptions(
     : { type: 'disabled' as const }
 
   // Get tools filtered by permission context
-  const tools = getTools(permissionContext)
+  const tools = getTools(permissionContext, SDK_TOOL_POOL_OPTIONS)
 
   // Create file state cache
   const readFileCache = createFileStateCacheWithSizeLimit(100)
@@ -1692,9 +1706,11 @@ export async function unstable_v2_resumeSession(
     let entries: JsonlEntry[]
     let preservedSegment: { headUuid: string; tailUuid: string; anchorUuid: string } | null = null
     let boundaryIndex = -1
+    let preBoundaryEndOffset = 0
 
     if (fileSize > SKIP_PRECOMPACT_THRESHOLD) {
       const scan = await readTranscriptForLoad(resolved.filePath, fileSize)
+      preBoundaryEndOffset = scan.boundaryStartOffset
       entries = parseJsonlEntries(scan.postBoundaryBuf.toString('utf8'))
       const boundary = findLastCompactBoundary(entries)
       preservedSegment = boundary.preservedSegment
@@ -1705,6 +1721,13 @@ export async function unstable_v2_resumeSession(
       preservedSegment = boundary.preservedSegment
       boundaryIndex = boundary.index
     }
+
+    await enforceSdkCodeModeTranscriptCompatibility({
+      filePath: resolved.filePath,
+      entries,
+      sessionId,
+      preBoundaryEndOffset,
+    })
 
     // Step 1: Index ALL non-sidechain entries by UUID (user, assistant, system, etc.)
     // CLI indexes all transcript-chain entries — we need system compact_boundary

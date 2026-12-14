@@ -54,13 +54,14 @@ import { createAgentWorktree, hasWorktreeChanges, removeAgentWorktree } from '..
 import { BASH_TOOL_NAME } from '../BashTool/toolName.js';
 import { BackgroundHint } from '../BashTool/UI.js';
 import { FILE_READ_TOOL_NAME } from '../FileReadTool/prompt.js';
+import { REPL_TOOL_NAME } from '../REPLTool/constants.js';
 import { spawnTeammate } from '../shared/spawnMultiAgent.js';
 import { setAgentColor } from './agentColorManager.js';
-import { agentToolResultSchema, classifyHandoffIfNeeded, emitTaskProgress, extractPartialResult, finalizeAgentTool, getLastToolUseName, runAsyncAgentLifecycle } from './agentToolUtils.js';
+import { agentToolResultSchema, classifyHandoffIfNeeded, emitTaskProgress, extractPartialResult, finalizeAgentTool, getLastToolUseName, resolveAgentTools, runAsyncAgentLifecycle } from './agentToolUtils.js';
 import { GENERAL_PURPOSE_AGENT } from './built-in/generalPurposeAgent.js';
 import { AGENT_TOOL_NAME, LEGACY_AGENT_TOOL_NAME, ONE_SHOT_BUILTIN_AGENT_TYPES } from './constants.js';
 import { buildForkedMessages, buildWorktreeNotice, FORK_AGENT, isForkSubagentEnabled, isInForkChild } from './forkSubagent.js';
-import { closeForegroundAgentForBackground, createForegroundAgentAbortController } from './foregroundAgentHandoff.js';
+import { closeForegroundAgentForBackground, createForegroundAgentAbortController, resolveReplAgentConcurrencyBudget } from './foregroundAgentHandoff.js';
 import type { AgentDefinition } from './loadAgentsDir.js';
 import { filterAgentsByMcpRequirements, hasRequiredMcpServers, isBuiltInAgent } from './loadAgentsDir.js';
 import { getPrompt } from './prompt.js';
@@ -77,12 +78,16 @@ const PROGRESS_THRESHOLD_MS = 2000; // Show background hint after 2 seconds
 // Check if background tasks are disabled at module load time
 const isBackgroundTasksDisabled =
 // eslint-disable-next-line custom-rules/no-process-env-top-level -- Intentional: schema must be defined at module load
-isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS);
+isEnvTruthy(process.env.OPENCLAUDE_DISABLE_BACKGROUND_TASKS);
+
+export function requiresBackgroundAgentExecution(backgroundRequested: boolean, forceSync: boolean): boolean {
+  return backgroundRequested && !forceSync && !isBackgroundTasksDisabled;
+}
 
 // Auto-background agent tasks after this many ms (0 = disabled)
 // Enabled by env var OR GrowthBook gate (checked lazily since GB may not be ready at module load)
 function getAutoBackgroundMs(): number {
-  if (isEnvTruthy(process.env.CLAUDE_AUTO_BACKGROUND_TASKS) || getFeatureValue_CACHED_MAY_BE_STALE('tengu_auto_background_agents', false)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_AUTO_BACKGROUND_TASKS) || getFeatureValue_CACHED_MAY_BE_STALE('tengu_auto_background_agents', false)) {
     return 120_000;
   }
   return 0;
@@ -322,7 +327,7 @@ export const AgentTool = buildTool({
 
     // Use inline env check instead of coordinatorModule to avoid circular
     // dependency issues during test module loading.
-    const isCoordinator = feature('COORDINATOR_MODE') ? isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE) : false;
+    const isCoordinator = feature('COORDINATOR_MODE') ? isEnvTruthy(process.env.OPENCLAUDE_COORDINATOR_MODE) : false;
     return await getPrompt(filteredAgents, isCoordinator, allowedAgentTypes);
   },
   name: AGENT_TOOL_NAME,
@@ -377,6 +382,9 @@ export const AgentTool = buildTool({
     }, appState);
     if (isTeammate() && teamName && name) {
       throw new Error('Teammates cannot spawn other teammates — the team roster is flat. To spawn a subagent instead, omit the `name` parameter.');
+    }
+    if (toolUseContext.replInnerExecution === true && teamName && name) {
+      throw new Error('Teammate spawning is unavailable inside a foreground REPL script. Omit `name` to use a synchronous subagent.');
     }
     // In-process teammates cannot spawn background agents (their lifecycle is
     // tied to the leader's process). Tmux teammates are separate processes and
@@ -579,7 +587,7 @@ export const AgentTool = buildTool({
 
     // Use inline env check instead of coordinatorModule to avoid circular
     // dependency issues during test module loading.
-    const isCoordinator = feature('COORDINATOR_MODE') ? isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE) : false;
+    const isCoordinator = feature('COORDINATOR_MODE') ? isEnvTruthy(process.env.OPENCLAUDE_COORDINATOR_MODE) : false;
 
     // Fork subagent experiment: force ALL spawns async for a unified
     // <task-notification> interaction model (not just fork spawns — all of them).
@@ -605,9 +613,16 @@ export const AgentTool = buildTool({
         `or GITHUB_COPILOT_OPTIMIZATION_DISABLED=1.`,
       );
     }
-    const shouldRunAsync = forceSyncCopilot || forcePlanModeSync
-      ? false
-      : (run_in_background === true || selectedAgent.background === true || isCoordinator || forceAsync || assistantForceAsync || (proactiveModule?.isProactiveActive() ?? false)) && !isBackgroundTasksDisabled;
+    const replInnerExecution = toolUseContext.replInnerExecution === true;
+    const asyncRequiredByAgentOrRuntime = selectedAgent.background === true || isCoordinator || forceAsync || assistantForceAsync || (proactiveModule?.isProactiveActive() ?? false);
+    const forceSync = forceSyncCopilot || forcePlanModeSync;
+    if (replInnerExecution && requiresBackgroundAgentExecution(asyncRequiredByAgentOrRuntime, forceSync)) {
+      throw new Error(`Agent '${selectedAgent.agentType}' requires background execution, which is unavailable inside a foreground REPL script.`);
+    }
+    const shouldRunAsync = requiresBackgroundAgentExecution(
+      run_in_background === true || asyncRequiredByAgentOrRuntime,
+      forceSync || replInnerExecution
+    );
 
     // Resolve agent params for logging and prebuilt system prompts. runAgent
     // resolves the same settings again before the actual query.
@@ -744,7 +759,36 @@ export const AgentTool = buildTool({
       ...appState.toolPermissionContext,
       mode: selectedAgent.permissionMode ?? 'acceptEdits'
     };
-    const workerTools = assembleToolPool(workerPermissionContext, appState.mcp.tools);
+    const buildWorkerTools = (mcpTools: typeof appState.mcp.tools) => {
+      const pool = assembleToolPool(workerPermissionContext, mcpTools, {
+        forceDirectToolInventory: shouldRunAsync || toolUseContext.options.isNonInteractiveSession || replInnerExecution,
+      });
+      const replTool = pool.find(tool => toolMatchesName(tool, REPL_TOOL_NAME));
+      return replTool && resolveAgentTools(selectedAgent, [replTool], shouldRunAsync).resolvedTools.length === 0
+        ? assembleToolPool(workerPermissionContext, mcpTools, { forceDirectToolInventory: true })
+        : pool;
+    };
+    let workerMcpTools = appState.mcp.tools;
+    let workerTools = buildWorkerTools(workerMcpTools);
+    const getMcpInventory = toolUseContext.options.mcpInventory?.get;
+    const refreshAvailableTools = !isForkPath && getMcpInventory ? () => {
+      const inventory = getMcpInventory();
+      if (inventory.tools !== workerMcpTools) {
+        workerMcpTools = inventory.tools;
+        workerTools = buildWorkerTools(workerMcpTools);
+      }
+      return { tools: workerTools, mcpClients: inventory.clients };
+    } : undefined;
+
+    // Reserve the slot before creating isolation, and release it on setup or
+    // execution failure as well as normal completion.
+    const replAgentBudget = replInnerExecution
+      ? resolveReplAgentConcurrencyBudget(toolUseContext)
+      : undefined;
+    replAgentBudget?.tryAcquire();
+    using _replAgentSlot = replAgentBudget
+      ? { [Symbol.dispose]: () => replAgentBudget.release() }
+      : undefined;
 
     // Create a stable agent ID early so it can be used for worktree slug
     const earlyAgentId = createAgentId();
@@ -825,6 +869,7 @@ export const AgentTool = buildTool({
         systemPrompt: asSystemPrompt(enhancedSystemPrompt)
       } : undefined,
       availableTools: isForkPath ? toolUseContext.options.tools : workerTools,
+      refreshAvailableTools,
       // Pass parent conversation when the fork-subagent path needs full
       // context. useExactTools inherits thinkingConfig (runAgent.ts:624).
       forkContextMessages: isForkPath ? toolUseContext.messages : undefined,
@@ -985,9 +1030,16 @@ export const AgentTool = buildTool({
         invocationEmitted: false
       };
 
+      if (replAgentBudget) {
+        runAgentParams.toolUseContext = {
+          ...toolUseContext,
+          replAgentConcurrencyBudget: replAgentBudget,
+        };
+      }
+
       // Wrap entire sync agent execution in context for analytics attribution
       // and optionally in a worktree cwd override for filesystem isolation
-      return runWithAgentContext(syncAgentContext, () => wrapWithCwd(async () => {
+      const syncWorkerPromise = runWithAgentContext(syncAgentContext, () => wrapWithCwd(async () => {
         const agentMessages: MessageType[] = [];
         const agentStartTime = Date.now();
         const syncTracker = createProgressTracker();
@@ -1020,7 +1072,7 @@ export const AgentTool = buildTool({
           type: 'background';
         }> | undefined;
         let cancelAutoBackground: (() => void) | undefined;
-        if (!isBackgroundTasksDisabled && !forceSyncCopilot && !forcePlanModeSync) {
+        if (!isBackgroundTasksDisabled && !forceSyncCopilot && !forcePlanModeSync && !replInnerExecution) {
           const registration = registerAgentForeground({
             agentId: syncAgentId,
             description,
@@ -1078,10 +1130,11 @@ export const AgentTool = buildTool({
             const elapsed = Date.now() - agentStartTime;
 
             // Show background hint after threshold (but task is already registered)
-            // Skip if background tasks are disabled or if Copilot mode is
-            // forcing synchronous execution (no foreground registration, so
-            // the hint would advertise a non-existent affordance).
-            if (!isBackgroundTasksDisabled && !forceSyncCopilot && !forcePlanModeSync && !backgroundHintShown && elapsed >= PROGRESS_THRESHOLD_MS && toolUseContext.setToolJSX) {
+            // Skip if background tasks are disabled, if Copilot/plan mode is
+            // forcing synchronous execution, or inside REPL inner agents
+            // (no foreground registration in any of these cases, so the hint
+            // would advertise a non-existent affordance).
+            if (!isBackgroundTasksDisabled && !forceSyncCopilot && !forcePlanModeSync && !replInnerExecution && !backgroundHintShown && elapsed >= PROGRESS_THRESHOLD_MS && toolUseContext.setToolJSX) {
               backgroundHintShown = true;
               toolUseContext.setToolJSX({
                 jsx: <BackgroundHint />,
@@ -1475,6 +1528,9 @@ export const AgentTool = buildTool({
           }
         };
       }));
+      if (!replAgentBudget) return syncWorkerPromise;
+      // Keep the reservation until the foreground worker settles.
+      return await syncWorkerPromise;
     }
   },
   isReadOnly() {

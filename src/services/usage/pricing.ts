@@ -17,5 +17,11 @@ export function estimateUsageRowCostUSD(row: UsageRollupRow): number | null {
     server_tool_use: { web_search_requests: row.webSearch },
     ...(row.fast && { speed: 'fast' }),
   } as Usage
-  return calculateKnownUSDCost(row.model, usage) ?? null
+  return (
+    calculateKnownUSDCost(row.model, usage, {
+      recordedSpeed: true,
+      requestCount: row.requests,
+      promptTier: row.promptTier,
+    }) ?? null
+  )
 }

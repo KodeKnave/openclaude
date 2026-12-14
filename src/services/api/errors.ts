@@ -30,6 +30,7 @@ import {
   isNonCustomOpusModel,
 } from 'src/utils/model/model.js'
 import { getModelStrings } from 'src/utils/model/modelStrings.js'
+import { matchesModelIdAtBoundary } from 'src/utils/model/modelIdMatch.js'
 import {
   getAPIProvider,
   isFirstPartyAnthropicProvider,
@@ -567,7 +568,7 @@ export function getOauthOrgNotAllowedErrorMessage(): string {
  * not via /login. Transient auth errors should suggest retrying, not logging in.
  */
 function isCCRMode(): boolean {
-  return isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+  return isEnvTruthy(process.env.OPENCLAUDE_REMOTE)
 }
 
 // Temp helper to log tool_use/tool_result mismatch errors
@@ -1293,7 +1294,7 @@ export function getAssistantMessageFromError(
   // Bedrock errors like "403 You don't have access to the model with the specified model ID."
   // don't contain the actual model ID
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) &&
     error instanceof Error &&
     error.message.toLowerCase().includes('model id')
   ) {
@@ -1378,6 +1379,42 @@ function get3PModelFallbackSuggestion(model: string): string | undefined {
   const m = model.toLowerCase()
   // Mirror the validation-time fallback chain in validateModel.ts so the error
   // path suggests the previous Opus for the recent models too.
+  if (
+    matchesModelIdAtBoundary(m, 'claude-fable-5-2') ||
+    matchesModelIdAtBoundary(m, 'claude_fable_5_2')
+  ) {
+    return getModelStrings().opus55
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-opus-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_opus_5_5')
+  ) {
+    return getModelStrings().opus5
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-opus-5') ||
+    matchesModelIdAtBoundary(m, 'claude_opus_5')
+  ) {
+    return getModelStrings().opus48
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-sonnet-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_sonnet_5_5')
+  ) {
+    return getModelStrings().sonnet5
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-sonnet-5') ||
+    matchesModelIdAtBoundary(m, 'claude_sonnet_5')
+  ) {
+    return getModelStrings().sonnet46
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-haiku-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_haiku_5_5')
+  ) {
+    return getModelStrings().haiku45
+  }
   if (m.includes('opus-4-8') || m.includes('opus_4_8')) {
     return getModelStrings().opus47
   }
@@ -1580,7 +1617,7 @@ export function classifyAPIError(error: unknown): string {
 
   // Bedrock-specific errors
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) &&
     error instanceof Error &&
     error.message.toLowerCase().includes('model id')
   ) {

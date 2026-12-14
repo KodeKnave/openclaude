@@ -39,6 +39,7 @@ import {
   getProjectRoot,
 } from '../../bootstrap/state.js'
 import { logForDebugging } from '../debug.js'
+import { resolveClaudeConfigHomeDir } from '../envUtils.js'
 import { expandPath, isPathInsideDir } from '../path.js'
 import { getPlatform, type Platform } from '../platform.js'
 import { settingsChangeDetector } from '../settings/changeDetector.js'
@@ -273,6 +274,16 @@ export function convertToSandboxRuntimeConfig(
   denyWrite.push(...getLegacyClaudeConfigDenyWritePaths(homedir()))
   if (process.env.CLAUDE_CONFIG_DIR) {
     denyWrite.push(resolve(process.env.CLAUDE_CONFIG_DIR))
+  }
+  // Protect more than settings.json when an explicit config home is set.
+  // Match the settings resolver's NFC normalization without changing the default.
+  // getClaudeTempDir() can fall back to <config home>/tmp, and the sandbox
+  // runtime applies denyWrite over allowWrite, so that fallback directory is
+  // then not writable inside the sandbox. To avoid the fallback, point
+  // CLAUDE_CODE_TMPDIR at a writable directory outside the config home.
+  const configDirEnv = process.env.OPENCLAUDE_CONFIG_DIR
+  if (configDirEnv) {
+    denyWrite.push(resolve(resolveClaudeConfigHomeDir({ configDirEnv })))
   }
   if (cwd !== originalCwd) {
     denyWrite.push(...getCurrentCwdSettingsDenyWritePaths(cwd))
@@ -839,6 +850,20 @@ function getExcludedCommands(): string[] {
 }
 
 /**
+ * sandbox-runtime (pinned dependency) still builds the child TMPDIR from the
+ * legacy CLAUDE_CODE_TMPDIR / CLAUDE_TMPDIR names. Mirror a canonical
+ * OPENCLAUDE_TMPDIR into the legacy name it reads, using the same resolved
+ * temp root that our filesystem policy allows, so both agree.
+ */
+export function syncSandboxRuntimeTmpDir(): void {
+  if (!process.env.OPENCLAUDE_TMPDIR) return
+  const resolved = getClaudeTempDir()
+  if (process.env.CLAUDE_CODE_TMPDIR !== resolved) {
+    process.env.CLAUDE_CODE_TMPDIR = resolved
+  }
+}
+
+/**
  * Wrap command with sandbox, optionally specifying the shell to use
  */
 async function wrapWithSandbox(
@@ -856,6 +881,7 @@ async function wrapWithSandbox(
     }
   }
 
+  syncSandboxRuntimeTmpDir()
   return BaseSandboxManager.wrapWithSandbox(
     command,
     binShell,
@@ -919,6 +945,7 @@ async function initialize(
       const runtimeConfig = convertToSandboxRuntimeConfig(settings)
 
       // Log monitor is automatically enabled for macOS
+      syncSandboxRuntimeTmpDir()
       await BaseSandboxManager.initialize(runtimeConfig, wrappedCallback)
 
       // Subscribe to settings changes to update sandbox config dynamically

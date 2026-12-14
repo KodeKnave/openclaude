@@ -18,9 +18,17 @@ import { resolveCurrentAnthropicAttributionPolicy } from '../services/api/authRo
 import { getAnthropicClient } from '../services/api/client.js'
 import { recordUsageEvent } from '../services/usage/ledger.js'
 import { applyAnthropicAttributionPolicy } from './anthropicAttribution.js'
-import { getModelBetas, modelSupportsStructuredOutputs } from './betas.js'
+import {
+  getAutoModeEndpointTrust,
+  getModelBetas,
+  modelSupportsStructuredOutputs,
+} from './betas.js'
 import { computeFingerprint } from './fingerprint.js'
-import { normalizeModelStringForAPI } from './model/model.js'
+import {
+  isDisabledThinkingRejected,
+  isSamplingParametersRejected,
+  normalizeModelStringForAPI,
+} from './model/model.js'
 
 type MessageParam = Anthropic.MessageParam
 type TextBlockParam = Anthropic.TextBlockParam
@@ -131,6 +139,11 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     model,
     source: 'side_query',
   })
+  // Client setup can change the active route. Recheck before sending any
+  // classifier transcript, including a sub-agent handoff.
+  if (opts.querySource === 'auto_mode' && getAutoModeEndpointTrust() === false) {
+    throw new Error('Auto mode endpoint no longer matches the trusted URL')
+  }
   const betas = [...getModelBetas(model)]
   // Add structured-outputs beta if using output_format and provider supports it
   if (
@@ -180,9 +193,19 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     attributionPolicy,
   )
 
+  const normalizedModel = normalizeModelStringForAPI(model)
+  const rejectsDisabledThinking =
+    isDisabledThinkingRejected(model) ||
+    isDisabledThinkingRejected(normalizedModel)
+  const rejectsSamplingParameters =
+    isSamplingParametersRejected(model) ||
+    isSamplingParametersRejected(normalizedModel)
+
   let thinkingConfig: BetaThinkingConfigParam | undefined
   if (thinking === false) {
-    thinkingConfig = { type: 'disabled' }
+    if (!rejectsDisabledThinking) {
+      thinkingConfig = { type: 'disabled' }
+    }
   } else if (thinking !== undefined) {
     thinkingConfig = {
       type: 'enabled',
@@ -190,7 +213,6 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     }
   }
 
-  const normalizedModel = normalizeModelStringForAPI(model)
   const start = Date.now()
   // biome-ignore lint/plugin: this IS the wrapper that handles OAuth attribution
   const response = await client.beta.messages.create(
@@ -202,7 +224,8 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
       ...(tools && { tools }),
       ...(tool_choice && { tool_choice }),
       ...(output_format && { output_config: { format: output_format } }),
-      ...(temperature !== undefined && { temperature }),
+      ...(temperature !== undefined &&
+        !rejectsSamplingParameters && { temperature }),
       ...(stop_sequences && { stop_sequences }),
       ...(thinkingConfig && { thinking: thinkingConfig }),
       ...(betas.length > 0 && { betas }),

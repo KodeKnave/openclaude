@@ -245,8 +245,13 @@ export async function fetchLocalOpenAIModelOptions(
     return null
   }
 
+  const processEnvSnapshot = { ...process.env }
   const { baseUrl } = resolveRequest()
-  const routeId = resolveDiscoveryRouteIdFromBaseUrl(baseUrl)
+  const routeId =
+    resolveDiscoveryRouteIdFromBaseUrl(baseUrl) ??
+    (processEnvSnapshot.OPENCLAUDE_PROVIDER_ROUTE_ID?.trim() === 'rapid-mlx'
+      ? 'rapid-mlx'
+      : null)
   const routeLabel =
     (routeId
       ? getGateway(routeId)?.label ?? getVendor(routeId)?.label
@@ -254,17 +259,21 @@ export async function fetchLocalOpenAIModelOptions(
   const routeCredential = resolveRouteCredentialValue({
     routeId: routeId ?? 'custom',
     baseUrl,
-    processEnv: process.env,
+    processEnv: processEnvSnapshot,
   })
   const apiKey = hasInvalidCredentialPlaceholder(routeCredential)
     ? undefined
     : firstUsableCredential(routeCredential)
 
   const customHeaders = parseCustomHeadersEnv(
-    process.env.ANTHROPIC_CUSTOM_HEADERS,
+    processEnvSnapshot.ANTHROPIC_CUSTOM_HEADERS,
   )
   const fallbackHeaders = routeId
-    ? getRouteDiscoveryHeaders(routeId, { baseUrl, headers: customHeaders })
+    ? getRouteDiscoveryHeaders(routeId, {
+        baseUrl,
+        headers: customHeaders,
+        processEnv: processEnvSnapshot,
+      })
     : customHeaders
 
   const discoverModels = deps.discoverModelsForRoute ?? discoverModelsForRoute
@@ -274,6 +283,7 @@ export async function fetchLocalOpenAIModelOptions(
         baseUrl,
         apiKey,
         headers: customHeaders,
+        processEnv: processEnvSnapshot,
       })
     : null
   const models =

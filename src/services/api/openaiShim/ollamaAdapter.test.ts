@@ -17,10 +17,10 @@ const originalEnv = {
   OPENAI_MODEL: process.env.OPENAI_MODEL,
   OPENAI_API_FORMAT: process.env.OPENAI_API_FORMAT,
   OPENAI_AZURE_STYLE: process.env.OPENAI_AZURE_STYLE,
-  CLAUDE_CODE_USE_GITHUB: process.env.CLAUDE_CODE_USE_GITHUB,
-  CLAUDE_CODE_USE_OPENAI: process.env.CLAUDE_CODE_USE_OPENAI,
-  CLAUDE_CODE_USE_GEMINI: process.env.CLAUDE_CODE_USE_GEMINI,
-  CLAUDE_CODE_USE_MISTRAL: process.env.CLAUDE_CODE_USE_MISTRAL,
+  OPENCLAUDE_USE_GITHUB: process.env.OPENCLAUDE_USE_GITHUB,
+  OPENCLAUDE_USE_OPENAI: process.env.OPENCLAUDE_USE_OPENAI,
+  OPENCLAUDE_USE_GEMINI: process.env.OPENCLAUDE_USE_GEMINI,
+  OPENCLAUDE_USE_MISTRAL: process.env.OPENCLAUDE_USE_MISTRAL,
   OPENCLAUDE_OLLAMA_NUM_CTX: process.env.OPENCLAUDE_OLLAMA_NUM_CTX,
   OLLAMA_CONTEXT_LENGTH: process.env.OLLAMA_CONTEXT_LENGTH,
 }
@@ -35,10 +35,10 @@ beforeEach(async () => {
   delete process.env.OPENAI_MODEL
   delete process.env.OPENAI_API_FORMAT
   delete process.env.OPENAI_AZURE_STYLE
-  delete process.env.CLAUDE_CODE_USE_GITHUB
-  delete process.env.CLAUDE_CODE_USE_OPENAI
-  delete process.env.CLAUDE_CODE_USE_GEMINI
-  delete process.env.CLAUDE_CODE_USE_MISTRAL
+  delete process.env.OPENCLAUDE_USE_GITHUB
+  delete process.env.OPENCLAUDE_USE_OPENAI
+  delete process.env.OPENCLAUDE_USE_GEMINI
+  delete process.env.OPENCLAUDE_USE_MISTRAL
   delete process.env.OPENCLAUDE_OLLAMA_NUM_CTX
   delete process.env.OLLAMA_CONTEXT_LENGTH
 })
@@ -214,6 +214,34 @@ test('converts native NDJSON streams to OpenAI SSE with tool finish and usage', 
   expect(body).toContain('"total_tokens":5')
 })
 
+test('keeps tool call indexes unique across Ollama stream chunks', async () => {
+  const native = [
+    JSON.stringify({
+      model: 'llama3',
+      message: { tool_calls: [{ function: { name: 'read_file', arguments: { path: 'a.txt' } } }] },
+      done: false,
+    }),
+    JSON.stringify({
+      model: 'llama3',
+      message: { tool_calls: [{ function: { name: 'read_file', arguments: { path: 'b.txt' } } }] },
+      done: false,
+    }),
+    JSON.stringify({ model: 'llama3', message: { content: '' }, done: true, done_reason: 'stop' }),
+  ].join('\n')
+  const converted = convertOllamaStreamingResponse(
+    new Response(native),
+    'fallback',
+    () => 'chatcmpl-stream',
+  )
+  const body = await converted.text()
+  const indexes = body
+    .split('\n')
+    .filter(line => line.startsWith('data: {'))
+    .flatMap(line => JSON.parse(line.slice(6)).choices?.[0]?.delta?.tool_calls ?? [])
+    .map((toolCall: { index: number }) => toolCall.index)
+  expect(indexes).toEqual([0, 1])
+})
+
 test('uses native Ollama chat endpoint when local base URL omits /v1', async () => {
   process.env.OPENAI_BASE_URL = 'http://localhost:11434'
   const requestUrls: string[] = []
@@ -320,7 +348,7 @@ test('the façade sends native tool names and preserves streaming tool finish', 
   })
 })
 
-test('native stream pull keeps reading until it enqueues output (thinking-only chunks)', async () => {
+test('native stream pull keeps reading until it enqueues output (empty chunks)', async () => {
   // A pull() that resolves without enqueuing leaves the pending read unresolved on
   // Node's WHATWG streams, so the request hangs until the stream idle timeout.
   // Bun re-pulls and coalesces queued reads, so piping a body would not catch it:
@@ -328,7 +356,7 @@ test('native stream pull keeps reading until it enqueues output (thinking-only c
   const encoder = new TextEncoder()
   const reads = [
     { model: 'llama3', message: { content: 'hi' }, done: false },
-    { model: 'llama3', message: { thinking: 'hmm' }, done: false },
+    { model: 'llama3', message: { content: '' }, done: false },
     { model: 'llama3', message: { content: ' there' }, done: true, done_reason: 'stop' },
   ].map(line => encoder.encode(`${JSON.stringify(line)}\n`))
   const body = {
@@ -369,8 +397,195 @@ test('native stream pull keeps reading until it enqueues output (thinking-only c
   await source!.pull!(controller)
   expect(enqueued.join('')).toContain('"content":"hi"')
   const afterFirstPull = enqueued.length
-  // The next read is thinking-only (no OpenAI delta): pull must keep reading.
+  // The next read has no OpenAI delta: pull must keep reading until output is enqueued.
   await source!.pull!(controller)
   expect(enqueued.length).toBeGreaterThan(afterFirstPull)
   expect(enqueued.join('')).toContain('"content":" there"')
+})
+
+test('maps native Ollama message.thinking to reasoning_content in non-streaming and streaming responses', async () => {
+  const nonStreaming = await convertOllamaNonStreamingResponse(
+    new Response(JSON.stringify({
+      model: 'qwen3:8b',
+      message: { role: 'assistant', thinking: 'plan', content: 'ok' },
+      done: true,
+      done_reason: 'stop',
+      prompt_eval_count: 5,
+      eval_count: 4,
+    })),
+    'fallback',
+    () => 'chatcmpl-think',
+  )
+  expect(await nonStreaming.json()).toMatchObject({
+    id: 'chatcmpl-think',
+    model: 'qwen3:8b',
+    choices: [{
+      message: { role: 'assistant', content: 'ok', reasoning_content: 'plan' },
+      finish_reason: 'stop',
+    }],
+  })
+
+  const nativeStream = [
+    JSON.stringify({ model: 'qwen3:8b', message: { thinking: 'plan' }, done: false }),
+    JSON.stringify({ model: 'qwen3:8b', message: { content: 'ok' }, done: true, done_reason: 'stop' }),
+  ].join('\n')
+  const streaming = convertOllamaStreamingResponse(
+    new Response(nativeStream),
+    'fallback',
+    () => 'chatcmpl-think-stream',
+  )
+  const body = await streaming.text()
+  expect(body).toContain('"reasoning_content":"plan"')
+  expect(body).toContain('"content":"ok"')
+})
+
+test('the façade preserves native Ollama thinking blocks in non-streaming and streaming responses', async () => {
+  process.env.OPENAI_BASE_URL = 'http://localhost:11434'
+  globalThis.fetch = (async () => new Response(JSON.stringify({
+    model: 'qwen3:8b',
+    message: { role: 'assistant', thinking: 'plan', content: 'ok' },
+    done: true,
+    done_reason: 'stop',
+  }), { headers: { 'Content-Type': 'application/json' } })) as unknown as typeof globalThis.fetch
+  const client = createOpenAIShimClient({}) as unknown as ShimClient
+
+  const message = await client.beta.messages.create({
+    model: 'qwen3:8b',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 64,
+    stream: false,
+  }) as { content?: Array<{ type?: string; thinking?: string; text?: string }> }
+
+  expect(message.content).toEqual([
+    { type: 'thinking', thinking: 'plan' },
+    { type: 'text', text: 'ok' },
+  ])
+
+  globalThis.fetch = (async () => new Response([
+    JSON.stringify({ model: 'qwen3:8b', message: { thinking: 'plan' }, done: false }),
+    JSON.stringify({ model: 'qwen3:8b', message: { content: 'ok' }, done: true, done_reason: 'stop' }),
+  ].join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } })) as unknown as typeof globalThis.fetch
+
+  const streamResult = await client.beta.messages.create({
+    model: 'qwen3:8b',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 64,
+    stream: true,
+  }).withResponse()
+  const events: Array<Record<string, unknown>> = []
+  for await (const event of streamResult.data) events.push(event)
+
+  expect(events.some(event =>
+    event.type === 'content_block_delta' &&
+    (event.delta as { type?: string; thinking?: string } | undefined)?.type === 'thinking_delta' &&
+    (event.delta as { thinking?: string } | undefined)?.thinking === 'plan',
+  )).toBe(true)
+  expect(events.some(event =>
+    event.type === 'content_block_delta' &&
+    (event.delta as { type?: string; text?: string } | undefined)?.type === 'text_delta' &&
+    (event.delta as { text?: string } | undefined)?.text === 'ok',
+  )).toBe(true)
+})
+
+test('forwards native Ollama in-stream error NDJSON lines as OpenAI SSE error events', async () => {
+  const native = [
+    JSON.stringify({ model: 'qwen3:8b', message: { content: 'Hi' }, done: false }),
+    JSON.stringify({ error: 'model runner has unexpectedly stopped' }),
+  ].join('\n')
+  const converted = convertOllamaStreamingResponse(
+    new Response(native),
+    'fallback',
+    () => 'chatcmpl-err-stream',
+  )
+  const body = await converted.text()
+  expect(body).toContain('"content":"Hi"')
+  expect(body).toContain('"error":{"message":"model runner has unexpectedly stopped","type":"api_error"}')
+  expect(body).not.toContain('data: [DONE]')
+})
+
+test('the façade throws APIError when native Ollama streaming returns an in-stream error line', async () => {
+  process.env.OPENAI_BASE_URL = 'http://localhost:11434'
+  globalThis.fetch = (async () => new Response([
+    JSON.stringify({ model: 'qwen3:8b', message: { content: 'Hi' }, done: false }),
+    JSON.stringify({ error: 'model runner has unexpectedly stopped' }),
+  ].join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } })) as unknown as typeof globalThis.fetch
+  const client = createOpenAIShimClient({}) as unknown as ShimClient
+
+  const streamResult = await client.beta.messages.create({
+    model: 'qwen3:8b',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 64,
+    stream: true,
+  }).withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  await expect((async () => {
+    for await (const event of streamResult.data) {
+      events.push(event)
+    }
+  })()).rejects.toThrow('model runner has unexpectedly stopped')
+
+  expect(events.some(event =>
+    event.type === 'content_block_delta' &&
+    (event.delta as { type?: string; text?: string } | undefined)?.type === 'text_delta' &&
+    (event.delta as { text?: string } | undefined)?.text === 'Hi',
+  )).toBe(true)
+})
+
+test('the façade does not complete or repeat a native Ollama stream when an error follows done:true', async () => {
+  process.env.OPENAI_BASE_URL = 'http://localhost:11434'
+  globalThis.fetch = (async () => new Response([
+    JSON.stringify({ model: 'qwen3:8b', message: { content: 'Hi' }, done: false }),
+    JSON.stringify({ model: 'qwen3:8b', message: { content: '' }, done: true, done_reason: 'stop' }),
+    JSON.stringify({ error: 'model runner has unexpectedly stopped' }),
+  ].join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } })) as unknown as typeof globalThis.fetch
+  const client = createOpenAIShimClient({}) as unknown as ShimClient
+
+  const streamResult = await client.beta.messages.create({
+    model: 'qwen3:8b',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 64,
+    stream: true,
+  }).withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  await expect((async () => {
+    for await (const event of streamResult.data) {
+      events.push(event)
+    }
+  })()).rejects.toThrow('model runner has unexpectedly stopped')
+
+  const texts = events
+    .filter(event => event.type === 'content_block_delta')
+    .map(event => (event.delta as { text?: string }).text)
+  expect(texts).toEqual(['Hi'])
+  expect(events.some(event => event.type === 'message_delta')).toBe(false)
+})
+
+test('the façade keeps visible text before an unclosed think tag when the stream errors', async () => {
+  process.env.OPENAI_BASE_URL = 'http://localhost:11434'
+  globalThis.fetch = (async () => new Response([
+    JSON.stringify({ model: 'qwen3:8b', message: { content: 'Hi<think>private' }, done: false }),
+    JSON.stringify({ error: 'model runner has unexpectedly stopped' }),
+  ].join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } })) as unknown as typeof globalThis.fetch
+  const client = createOpenAIShimClient({}) as unknown as ShimClient
+
+  const streamResult = await client.beta.messages.create({
+    model: 'qwen3:8b',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 64,
+    stream: true,
+  }).withResponse()
+
+  const events: Array<Record<string, unknown>> = []
+  await expect((async () => {
+    for await (const event of streamResult.data) {
+      events.push(event)
+    }
+  })()).rejects.toThrow('model runner has unexpectedly stopped')
+
+  const texts = events
+    .filter(event => event.type === 'content_block_delta')
+    .map(event => (event.delta as { text?: string }).text)
+  expect(texts).toEqual(['Hi'])
 })

@@ -7,13 +7,16 @@ import * as React from 'react';
 import { useState, useCallback } from 'react';
 import { useKeybinding, useKeybindings } from '../../keybindings/useKeybinding.js';
 import figures from 'figures';
-import { type GlobalConfig, saveGlobalConfig, getCurrentProjectConfig, type OutputStyle, MAX_MESSAGES_COMPACTION_THRESHOLDS, normalizeMaxMessagesCompactionThreshold } from '../../utils/config.js';
+import { type GlobalConfig, saveGlobalConfig, getCurrentProjectConfig, type OutputStyle, normalizeMaxMessagesCompactionThreshold } from '../../utils/config.js';
 import { normalizeApiKeyForConfig } from '../../utils/authPortable.js';
 import { getGlobalConfig, getAutoUpdaterDisabledReason, formatAutoUpdaterDisabledReason, getRemoteControlAtStartup } from '../../utils/config.js';
 import { normalizeCompactTailTurns } from '../../utils/relevancePruning.js';
 import { normalizeReplMaxTurns, REPL_MAX_TURNS_OPTIONS } from '../../utils/replMaxTurns.js';
+import { getMaxMessagesCompactionThresholdPicker } from '../../utils/maxActiveMessages.js';
 import { formatQueryIdleTimeoutMs } from '../../utils/queryGuardConfig.js';
 import { createQueryIdleTimeoutSetting } from './queryIdleTimeoutSetting.js';
+import { createAutoCompactTokenPercentSetting } from './autoCompactTokenPercentSetting.js';
+import { normalizeAutoCompactTokenPercent } from '../../utils/autoCompactTokenPercent.js';
 import chalk from 'chalk';
 import { getModeColor, permissionModeTitle, permissionModeFromString, toExternalPermissionMode, isExternalPermissionMode, PERMISSION_MODES, type ExternalPermissionMode, type PermissionMode } from '../../utils/permissions/PermissionMode.js';
 import { getAutoModeEnabledState, hasAutoModeOptInAnySource, transitionPlanAutoMode } from '../../utils/permissions/permissionSetup.js';
@@ -203,7 +206,7 @@ export function Config({
     onIsSearchModeChange?.(ownsEsc);
   }, [ownsEsc, onIsSearchModeChange]);
   const isConnectedToIde = hasAccessToIDEExtensionDiffFeature(context.options.mcpClients);
-  const isFileCheckpointingAvailable = !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING);
+  const isFileCheckpointingAvailable = !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_FILE_CHECKPOINTING);
   const memoryFiles = React.use(getMemoryFiles(true)) as MemoryFileInfo[];
   function getPendingExternalIncludesScope(): 'User' | 'Project' | null {
     const cfg = getCurrentProjectConfig();
@@ -276,6 +279,7 @@ export function Config({
     });
   }
 
+  const maxMessagesCompactionThresholdPicker = getMaxMessagesCompactionThresholdPicker(globalConfig.maxMessagesCompactionThreshold);
   // TODO: Add MCP servers
   const settingsItems: Setting[] = [
   // Global settings
@@ -318,11 +322,12 @@ export function Config({
   }, {
     id: 'maxMessagesCompactionThreshold',
     label: 'Message-count compaction',
-    value: normalizeMaxMessagesCompactionThreshold(globalConfig.maxMessagesCompactionThreshold),
-    options: [...MAX_MESSAGES_COMPACTION_THRESHOLDS],
+    // Keeps a hand-edited custom value selectable alongside the presets.
+    value: maxMessagesCompactionThresholdPicker.value,
+    options: maxMessagesCompactionThresholdPicker.options,
     type: 'enum' as const,
     onChange(maxMessagesCompactionThreshold: string) {
-      const normalizedThreshold = normalizeMaxMessagesCompactionThreshold(maxMessagesCompactionThreshold);
+      const normalizedThreshold = maxMessagesCompactionThresholdPicker.parseOption(maxMessagesCompactionThreshold);
       saveGlobalConfig(current => ({
         ...current,
         maxMessagesCompactionThreshold: normalizedThreshold
@@ -335,7 +340,16 @@ export function Config({
         threshold: normalizedThreshold as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
     }
-  }, {
+  }, createAutoCompactTokenPercentSetting(globalConfig, process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE, {
+    saveGlobalConfig,
+    getGlobalConfig,
+    setGlobalConfig,
+    logChange(percent) {
+      logEvent('tengu_auto_compact_token_percent_changed', {
+        percent
+      });
+    }
+  }), {
     id: 'compactTailTurns',
     label: 'Compaction: recent messages kept',
     // Display and persist through the SAME normalization autoCompact applies,
@@ -1367,6 +1381,10 @@ export function Config({
     if (globalConfig.maxMessagesCompactionThreshold !== initialConfig.current.maxMessagesCompactionThreshold) {
       const threshold = normalizeMaxMessagesCompactionThreshold(globalConfig.maxMessagesCompactionThreshold);
       formattedChanges.push(threshold === 'off' ? 'Disabled message-count compaction' : `Set message-count compaction to ${threshold}`);
+    }
+    if (globalConfig.autoCompactTokenPercent !== initialConfig.current.autoCompactTokenPercent) {
+      const percent = normalizeAutoCompactTokenPercent(globalConfig.autoCompactTokenPercent);
+      formattedChanges.push(`${percent === undefined ? 'Set token-percent compaction to default (use environment)' : `Set token-percent compaction to ${percent}% of effective context`}; /ctx shows the token threshold`);
     }
     if (globalConfig.compactTailTurns !== initialConfig.current.compactTailTurns) {
       formattedChanges.push(`Set compaction recent messages kept to ${normalizeCompactTailTurns(globalConfig.compactTailTurns)}`);

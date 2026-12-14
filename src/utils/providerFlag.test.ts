@@ -13,11 +13,23 @@ import {
   applyModelFlagFromArgs,
   VALID_PROVIDERS,
 } from './providerFlag.js'
+import { aimlapiProvider } from '../tools/WebSearchTool/providers/aimlapi.js'
+import { hasAimlapiMcpCredential } from '../plugins/bundled/aimlapiMcp.js'
 import { resolveActiveRouteIdFromEnv } from '../integrations/routeMetadata.js'
 import { snapshotEnv } from '../test/envSnapshot.js'
 
 const ENV_KEYS = [
-  'CLAUDE_CODE_PROVIDER_ROUTE_ID',
+  'OPENCLAUDE_PROVIDER_ROUTE_ID',
+  'OPENCLAUDE_USE_OPENAI',
+  'OPENCLAUDE_USE_GEMINI',
+  'OPENCLAUDE_USE_GEMINI_VERTEX',
+  'OPENCLAUDE_USE_GITHUB',
+  'OPENCLAUDE_USE_MISTRAL',
+  'OPENCLAUDE_USE_BEDROCK',
+  'OPENCLAUDE_USE_VERTEX',
+  'OPENCLAUDE_USE_FOUNDRY',
+  // Legacy aliases stay valid during the rename; snapshot them so the
+  // legacy-only switch test cannot leak into sibling tests.
   'CLAUDE_CODE_USE_OPENAI',
   'CLAUDE_CODE_USE_GEMINI',
   'CLAUDE_CODE_USE_GEMINI_VERTEX',
@@ -28,6 +40,7 @@ const ENV_KEYS = [
   'CLAUDE_CODE_USE_FOUNDRY',
   'OPENAI_BASE_URL',
   'OPENAI_API_BASE',
+  'OPENAI_API_KEYS',
   'OPENAI_API_KEY',
   'OPENAI_MODEL',
   'OPENAI_API_FORMAT',
@@ -35,6 +48,7 @@ const ENV_KEYS = [
   'OPENAI_AUTH_HEADER',
   'OPENAI_AUTH_SCHEME',
   'OPENAI_AUTH_HEADER_VALUE',
+  'AIMLAPI_API_KEY',
   'LLMTR_API_KEY',
   'CMD_API_KEY',
   'COMMANDCODE_API_KEY',
@@ -154,8 +168,24 @@ describe('applyProviderFlag - anthropic', () => {
   test('sets no env vars for anthropic (default)', () => {
     const result = applyProviderFlag('anthropic', [])
     expect(result.error).toBeUndefined()
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBeUndefined()
+    expect(process.env.OPENCLAUDE_USE_GEMINI).toBeUndefined()
+  })
+
+  test('clears a legacy-only provider selection when switching to anthropic', () => {
+    // Operations launching with the pre-rename spelling: the bootstrap mirrors
+    // it into OPENCLAUDE_USE_OPENAI, but the legacy key survives a
+    // canonical-only cleanup and subprocesses/the VS Code fallback still read
+    // it. Switching must drop both spellings.
+    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = '1'
+
+    applyProviderFlag('anthropic', [])
+
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBeUndefined()
     expect(process.env.CLAUDE_CODE_USE_OPENAI).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_GEMINI).toBeUndefined()
+    expect(process.env.CLAUDE_CODE_USE_GEMINI_VERTEX).toBeUndefined()
   })
 
   test('clears a previously selected custom Anthropic endpoint', () => {
@@ -213,7 +243,7 @@ describe('applyProviderFlag - custom Anthropic-compatible', () => {
   ])('preserves the active provider on %s', (_label, baseUrl, token) => {
     if (baseUrl) process.env.ANTHROPIC_BASE_URL = baseUrl
     if (token) process.env.ANTHROPIC_AUTH_TOKEN = token
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.NVIDIA_NIM = '1'
     process.env.NVIDIA_API_KEY = 'nv-key'
     process.env.OPENAI_API_KEY = 'nv-key'
@@ -256,7 +286,7 @@ describe('applyProviderFlag - custom Anthropic-compatible', () => {
     process.env.ANTHROPIC_BASE_URL = 'https://proxy.example/v1'
     process.env.ANTHROPIC_AUTH_TOKEN = 'proxy-token'
     process.env.ANTHROPIC_API_KEY = 'stale-anthropic-key'
-    process.env.CLAUDE_CODE_USE_FOUNDRY = '1'
+    process.env.OPENCLAUDE_USE_FOUNDRY = '1'
     process.env.OPENAI_BASE_URL = 'https://stale.example/v1'
     process.env.OPENAI_API_BASE = 'https://stale.example/v1'
     process.env.OPENAI_API_FORMAT = 'responses'
@@ -267,8 +297,8 @@ describe('applyProviderFlag - custom Anthropic-compatible', () => {
     const result = applyProviderFlag('custom-anthropic', ['--model', 'proxy-model'])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_FOUNDRY).toBeUndefined()
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBeUndefined()
+    expect(process.env.OPENCLAUDE_USE_FOUNDRY).toBeUndefined()
     expect(process.env.OPENAI_MODEL).toBeUndefined()
     expect(process.env.OPENAI_BASE_URL).toBeUndefined()
     expect(process.env.OPENAI_API_BASE).toBeUndefined()
@@ -325,11 +355,21 @@ describe('VALID_PROVIDERS', () => {
   })
 })
 
+test('ChatGPT plan is explicit even though OpenAI shares its URL', () => {
+  process.env.OPENAI_BASE_URL = 'https://chatgpt.com/backend-api/codex'
+  expect(applyProviderFlag('chatgpt-plan', ['--model', 'gpt-6.2-sol'])).toEqual({})
+  expect(process.env.OPENAI_BASE_URL).toBe('https://api.openai.com/v1')
+  expect(process.env.OPENAI_MODEL).toBe('gpt-6.2-sol')
+  expect(resolveActiveRouteIdFromEnv()).toBe('chatgpt-plan')
+  applyProviderFlag('openai', [])
+  expect(resolveActiveRouteIdFromEnv()).toBe('openai')
+})
+
 describe('applyProviderFlag - openai', () => {
-  test('sets CLAUDE_CODE_USE_OPENAI=1', () => {
+  test('sets OPENCLAUDE_USE_OPENAI=1', () => {
     const result = applyProviderFlag('openai', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
   })
 
   test('sets OPENAI_MODEL when --model is provided', () => {
@@ -363,7 +403,7 @@ describe('applyProviderFlag - cloudflare', () => {
     process.env.CLOUDFLARE_API_TOKEN = 'cf-token'
     const result = applyProviderFlag('cloudflare', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     // The descriptor default contains an unresolved `<ACCOUNT_ID>` placeholder;
     // it must not be installed verbatim as a broken endpoint.
     expect(process.env.OPENAI_BASE_URL).toBeUndefined()
@@ -473,10 +513,10 @@ describe('applyProviderFlag - cloudflare', () => {
 })
 
 describe('applyProviderFlag - gemini', () => {
-  test('sets CLAUDE_CODE_USE_GEMINI=1', () => {
+  test('sets OPENCLAUDE_USE_GEMINI=1', () => {
     const result = applyProviderFlag('gemini', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_GEMINI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_GEMINI).toBe('1')
   })
 
   test('sets GEMINI_MODEL when --model is provided', () => {
@@ -486,19 +526,19 @@ describe('applyProviderFlag - gemini', () => {
 })
 
 describe('applyProviderFlag - github', () => {
-  test('sets CLAUDE_CODE_USE_GITHUB=1', () => {
+  test('sets OPENCLAUDE_USE_GITHUB=1', () => {
     const result = applyProviderFlag('github', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_GITHUB).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_GITHUB).toBe('1')
   })
 })
 
 describe('applyProviderFlag - gemini-vertex', () => {
-  test('sets CLAUDE_CODE_USE_GEMINI_VERTEX=1 without OpenAI routing', () => {
+  test('sets OPENCLAUDE_USE_GEMINI_VERTEX=1 without OpenAI routing', () => {
     const result = applyProviderFlag('gemini-vertex', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_GEMINI_VERTEX).toBe('1')
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBeUndefined()
+    expect(process.env.OPENCLAUDE_USE_GEMINI_VERTEX).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBeUndefined()
   })
 
   test('sets GEMINI_VERTEX_MODEL when --model is provided', () => {
@@ -509,35 +549,35 @@ describe('applyProviderFlag - gemini-vertex', () => {
   test('clears the Gemini Vertex flag when switching to another provider', () => {
     applyProviderFlag('gemini-vertex', [])
     applyProviderFlag('openai', [])
-    expect(process.env.CLAUDE_CODE_USE_GEMINI_VERTEX).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_GEMINI_VERTEX).toBeUndefined()
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
   })
 })
 
 describe('applyProviderFlag - bedrock', () => {
-  test('sets CLAUDE_CODE_USE_BEDROCK=1', () => {
+  test('sets OPENCLAUDE_USE_BEDROCK=1', () => {
     const result = applyProviderFlag('bedrock', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_BEDROCK).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_BEDROCK).toBe('1')
   })
 })
 
 describe('applyProviderFlag - vertex', () => {
-  test('sets CLAUDE_CODE_USE_VERTEX=1', () => {
+  test('sets OPENCLAUDE_USE_VERTEX=1', () => {
     const result = applyProviderFlag('vertex', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_VERTEX).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_VERTEX).toBe('1')
   })
 })
 
 describe('applyProviderFlag - ollama', () => {
-  test('sets CLAUDE_CODE_USE_OPENAI=1 with Ollama defaults when unset', () => {
+  test('sets OPENCLAUDE_USE_OPENAI=1 with Ollama defaults when unset', () => {
     delete process.env.OPENAI_BASE_URL
     delete process.env.OPENAI_API_KEY
 
     const result = applyProviderFlag('ollama', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL!).toBe('http://localhost:11434/v1')
     expect(process.env.OPENAI_API_KEY!).toBe('ollama')
   })
@@ -577,7 +617,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('deepseek', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.deepseek.com/v1')
     expect(process.env.OPENAI_MODEL).toBe('deepseek-v4-pro')
   })
@@ -586,7 +626,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('openrouter', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://openrouter.ai/api/v1')
   })
 
@@ -596,7 +636,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('openrouter', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('http://proxy.local:8080/v1')
   })
 
@@ -758,7 +798,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     expect(result.error).toContain('requires the Anthropic Messages protocol')
     expect(process.env.OPENAI_BASE_URL).toBe('https://openrouter.ai/api/v1')
     expect(process.env.OPENAI_MODEL).toBe('anthropic/claude-sonnet-4.6')
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBeUndefined()
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBeUndefined()
   })
 
   test('Command Code rejects an explicit incompatible model', () => {
@@ -833,7 +873,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('gitlawb-opengateway', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBeUndefined()
     expect(process.env.OPENAI_API_BASE).toBe('http://proxy.local:8080/v1')
     expect(process.env.OPENAI_API_KEY).toBe('fake-ogw-key')
@@ -845,7 +885,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('gitlawb-opengateway', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.twigpine.com/v1')
     expect(process.env.OPENAI_MODEL).toBe('auto')
     expect(process.env.OPENAI_API_BASE).toBe('undefined')
@@ -868,7 +908,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('gitlawb-opengateway', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.twigpine.com/v1')
     expect(process.env.OPENGATEWAY_API_KEY).toBe('fake-ogw-key')
     expect(process.env.OPENAI_API_KEY).toBe('fake-ogw-key')
@@ -881,7 +921,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('gitlawb-opengateway', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8181/v1')
   })
 
@@ -892,7 +932,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('gitlawb-opengateway', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8181/v1')
     expect(process.env.OPENAI_API_KEY).toBe('fake-ogw-key')
   })
@@ -905,7 +945,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('gitlawb-opengateway', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8181/v1')
     expect(process.env.OPENAI_API_KEY).toBe('fake-ogw-key')
   })
@@ -918,7 +958,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('gitlawb-opengateway', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8181/v1')
     expect(process.env.OPENAI_API_KEY).toBe('fake-openai-fallback')
   })
@@ -945,7 +985,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('openrouter', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://openrouter.ai/api/v1')
     expect(process.env.OPENAI_API_KEY).toBeUndefined()
     expect(process.env.OPENGATEWAY_API_KEY).toBe('fake-ogw-key')
@@ -958,7 +998,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('openrouter', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://openrouter.ai/api/v1')
     expect(process.env.OPENGATEWAY_API_KEY).toBe('fake-ogw-key')
   })
@@ -969,7 +1009,7 @@ describe('applyProviderFlag - descriptor-backed openai-compatible routes', () =>
     const result = applyProviderFlag('openrouter', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.NVIDIA_NIM).toBeUndefined()
     expect(process.env.OPENAI_BASE_URL).toBe('https://openrouter.ai/api/v1')
   })
@@ -1058,7 +1098,7 @@ describe('applyProviderFlag - minimax', () => {
     const result = applyProviderFlag('minimax', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBeUndefined()
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBeUndefined()
     expect(process.env.ANTHROPIC_BASE_URL).toBe('https://api.minimax.io/anthropic')
     expect(process.env.ANTHROPIC_MODEL).toBe('MiniMax-M3.1-Flash')
     expect(process.env.OPENAI_BASE_URL).toBeUndefined()
@@ -1073,7 +1113,7 @@ describe('applyProviderFlag - nvidia-nim', () => {
     const result = applyProviderFlag('nvidia-nim', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.NVIDIA_NIM).toBe('1')
     expect(process.env.OPENAI_API_KEY).toBe('nvidia-live-key')
     expect(process.env.OPENAI_BASE_URL).toBe('https://integrate.api.nvidia.com/v1')
@@ -1085,7 +1125,7 @@ describe('applyProviderFlag - zai', () => {
     const result = applyProviderFlag('zai', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.z.ai/api/coding/paas/v4')
     expect(process.env.OPENAI_MODEL).toBe('glm-5.2')
   })
@@ -1098,7 +1138,7 @@ describe('applyProviderFlag - longcat', () => {
     const result = applyProviderFlag('longcat', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.longcat.chat/openai/v1')
     expect(process.env.OPENAI_MODEL).toBe('LongCat-2.0')
     expect(process.env.OPENAI_API_KEY).toBe('longcat-secret-key')
@@ -1160,7 +1200,7 @@ describe('applyProviderFlag - xiaomi-mimo', () => {
     const result = applyProviderFlag('xiaomi-mimo', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.xiaomimimo.com/v1')
     expect(process.env.OPENAI_MODEL).toBe('mimo-v2.5-pro')
     expect(process.env.OPENAI_API_KEY).toBe('mimo-secret-key')
@@ -1180,7 +1220,7 @@ describe('applyProviderFlag - xiaomi-mimo-token', () => {
     const result = applyProviderFlag('xiaomi-mimo-token', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe(
       'https://token-plan-sgp.xiaomimimo.com/v1',
     )
@@ -1194,7 +1234,7 @@ describe('applyProviderFlag - xiaomi-mimo-token', () => {
     const result = applyProviderFlag('xiaomi-mimo-token', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe(
       'https://token-plan-sgp.xiaomimimo.com/v1',
     )
@@ -1214,7 +1254,7 @@ describe('applyProviderFlag - venice', () => {
     const result = applyProviderFlag('venice', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.venice.ai/api/v1')
     expect(process.env.OPENAI_MODEL).toBe('venice-uncensored')
     expect(process.env.OPENAI_API_KEY).toBe('venice-secret-key')
@@ -1228,7 +1268,7 @@ describe('applyProviderFlag - atlas-cloud', () => {
     const result = applyProviderFlag('atlas-cloud', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.atlascloud.ai/v1')
     expect(process.env.OPENAI_MODEL).toBe('deepseek-ai/deepseek-v4-pro')
     expect(process.env.OPENAI_API_KEY).toBe('atlas-secret-key')
@@ -1303,7 +1343,7 @@ describe('applyProviderFlag - gmi-cloud', () => {
     const result = applyProviderFlag('gmi-cloud', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.gmi-serving.com/v1')
     expect(process.env.OPENAI_MODEL).toBe('Qwen/Qwen3.8-Max')
     expect(process.env.OPENAI_API_KEY).toBe('gmi-secret-key')
@@ -1409,7 +1449,7 @@ describe('applyProviderFlag - apismart', () => {
     const result = applyProviderFlag('apismart', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://gw.apismart.ai/v1')
     expect(process.env.OPENAI_MODEL).toBe('DEEPSEEK_V4_FLASH')
     expect(process.env.OPENAI_API_KEY).toBe('apismart-secret-key')
@@ -1520,13 +1560,13 @@ describe('applyProviderFlag - apismart', () => {
 })
 
 describe('applyProviderFlag - xai', () => {
-  test('sets CLAUDE_CODE_USE_OPENAI=1 with xAI defaults when unset', () => {
+  test('sets OPENCLAUDE_USE_OPENAI=1 with xAI defaults when unset', () => {
     delete process.env.OPENAI_BASE_URL
     delete process.env.OPENAI_API_KEY
 
     const result = applyProviderFlag('xai', [])
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL as string | undefined).toBe('https://api.x.ai/v1')
     expect(process.env.OPENAI_MODEL).toBe('grok-4.6')
   })
@@ -1576,7 +1616,7 @@ describe('applyProviderFlagFromArgs', () => {
     ])
 
     expect(result?.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL!).toBe('http://localhost:11434/v1')
     expect(process.env.OPENAI_API_KEY!).toBe('ollama')
     expect(process.env.OPENAI_MODEL).toBe('qwen2.5:3b')
@@ -1739,7 +1779,7 @@ describe('applyModelFlagFromArgs', () => {
   })
 
   test('is a no-op when --provider is also present (handled by applyProviderFlagFromArgs)', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     applyModelFlagFromArgs(['--provider', 'openai', '--model', 'gpt-4o'])
     expect(process.env.OPENAI_MODEL).toBeUndefined()
   })
@@ -1753,15 +1793,15 @@ describe('applyModelFlagFromArgs', () => {
     expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
   })
 
-  test('sets OPENAI_MODEL when CLAUDE_CODE_USE_OPENAI is active', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  test('sets OPENAI_MODEL when OPENCLAUDE_USE_OPENAI is active', () => {
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     applyModelFlagFromArgs(['--model', 'gpt-4o-mini'])
     expect(process.env.OPENAI_MODEL).toBe('gpt-4o-mini')
   })
 
   test('resolves default for an active Command Code route', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
-    process.env.CLAUDE_CODE_PROVIDER_ROUTE_ID = 'commandcode'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'commandcode'
     process.env.OPENAI_BASE_URL = 'https://api.commandcode.ai/provider/v1'
 
     const result = applyModelFlagFromArgs(['--model', 'default'])
@@ -1771,7 +1811,7 @@ describe('applyModelFlagFromArgs', () => {
   })
 
   test('rejects an incompatible model override on the active Command Code route', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_BASE_URL = 'https://api.commandcode.ai/provider/v1'
     process.env.OPENAI_MODEL = 'deepseek/deepseek-v4-flash'
 
@@ -1785,7 +1825,7 @@ describe('applyModelFlagFromArgs', () => {
   })
 
   test('rejects an incompatible equals-separated model on the active Command Code route', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_BASE_URL = 'https://api.commandcode.ai/provider/v1'
     process.env.OPENAI_MODEL = 'deepseek/deepseek-v4-flash'
 
@@ -1797,33 +1837,33 @@ describe('applyModelFlagFromArgs', () => {
     expect(process.env.OPENAI_MODEL).toBe('deepseek/deepseek-v4-flash')
   })
 
-  test('sets GEMINI_MODEL when CLAUDE_CODE_USE_GEMINI is active', () => {
-    process.env.CLAUDE_CODE_USE_GEMINI = '1'
+  test('sets GEMINI_MODEL when OPENCLAUDE_USE_GEMINI is active', () => {
+    process.env.OPENCLAUDE_USE_GEMINI = '1'
     applyModelFlagFromArgs(['--model', 'gemini-2.0-flash'])
     expect(process.env.GEMINI_MODEL).toBe('gemini-2.0-flash')
   })
 
-  test('sets GEMINI_VERTEX_MODEL when CLAUDE_CODE_USE_GEMINI_VERTEX is active', () => {
-    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = '1'
+  test('sets GEMINI_VERTEX_MODEL when OPENCLAUDE_USE_GEMINI_VERTEX is active', () => {
+    process.env.OPENCLAUDE_USE_GEMINI_VERTEX = '1'
     applyModelFlagFromArgs(['--model', 'gemini-2.5-flash'])
     expect(process.env.GEMINI_VERTEX_MODEL).toBe('gemini-2.5-flash')
   })
 
   test('sets GEMINI_VERTEX_MODEL for isEnvTruthy flag values (yes/on)', () => {
     // The flag check uses isEnvTruthy, so non-canonical truthy values route too.
-    process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = 'yes'
+    process.env.OPENCLAUDE_USE_GEMINI_VERTEX = 'yes'
     applyModelFlagFromArgs(['--model', 'gemini-2.5-pro'])
     expect(process.env.GEMINI_VERTEX_MODEL).toBe('gemini-2.5-pro')
   })
 
-  test('sets MISTRAL_MODEL when CLAUDE_CODE_USE_MISTRAL is active', () => {
-    process.env.CLAUDE_CODE_USE_MISTRAL = '1'
+  test('sets MISTRAL_MODEL when OPENCLAUDE_USE_MISTRAL is active', () => {
+    process.env.OPENCLAUDE_USE_MISTRAL = '1'
     applyModelFlagFromArgs(['--model', 'devstral-latest'])
     expect(process.env.MISTRAL_MODEL).toBe('devstral-latest')
   })
 
-  test('sets OPENAI_MODEL when CLAUDE_CODE_USE_GITHUB is active', () => {
-    process.env.CLAUDE_CODE_USE_GITHUB = '1'
+  test('sets OPENAI_MODEL when OPENCLAUDE_USE_GITHUB is active', () => {
+    process.env.OPENCLAUDE_USE_GITHUB = '1'
     applyModelFlagFromArgs(['--model', 'gpt-4.1'])
     expect(process.env.OPENAI_MODEL).toBe('gpt-4.1')
   })
@@ -1834,14 +1874,14 @@ describe('applyModelFlagFromArgs', () => {
   })
 
   test('overrides an existing *_MODEL value (saved profile override)', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_MODEL = 'gpt-4o'
     applyModelFlagFromArgs(['--model', 'gpt-4o-mini'])
     expect(process.env.OPENAI_MODEL).toBe('gpt-4o-mini')
   })
 
   test('accepts --model value containing colons (ollama tag syntax)', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     applyModelFlagFromArgs(['--model', 'qwen2.5-coder:14b'])
     expect(process.env.OPENAI_MODEL).toBe('qwen2.5-coder:14b')
   })
@@ -1854,7 +1894,7 @@ describe('applyProviderFlag - concentrate', () => {
     const result = applyProviderFlag('concentrate', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://api.concentrate.ai/v1')
     expect(process.env.OPENAI_MODEL).toBe('deepseek-v4-flash')
     expect(process.env.OPENAI_API_KEY).toBe('concentrate-secret-key')
@@ -1979,7 +2019,7 @@ describe('applyProviderFlag - api-route', () => {
     const result = applyProviderFlag('api-route', [])
 
     expect(result.error).toBeUndefined()
-    expect(process.env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(process.env.OPENAI_BASE_URL).toBe('https://global.api-route.com/v1')
     expect(process.env.OPENAI_API_KEY).toBe('api-route-secret-key')
     expect(process.env.OPENAI_MODEL).toBe('claude-sonnet-4-6')
@@ -2127,6 +2167,136 @@ test.each([
   expect(process.env.OPENAI_BASE_URL).toBe('https://api.openai.com/v1')
   if (expected === undefined) expect(process.env.OPENAI_API_KEY).toBeUndefined()
   else expect(process.env.OPENAI_API_KEY).toBe(expected)
+})
+
+test('rapid-mlx provider flag stamps explicit route identity and clears it on provider switch', () => {
+  expect(applyProviderFlag('rapid-mlx', [])).toEqual({})
+  expect(process.env.OPENCLAUDE_USE_OPENAI).toBe('1')
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8000/v1')
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('rapid-mlx')
+  expect(resolveActiveRouteIdFromEnv(process.env)).toBe('rapid-mlx')
+
+  expect(applyProviderFlag('custom', [])).toEqual({})
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBeUndefined()
+  expect(resolveActiveRouteIdFromEnv(process.env)).toBe('custom')
+})
+
+test('switching from explicit rapid-mlx to lmstudio replaces port 8000, while unstamped port 8000 is preserved', () => {
+  expect(applyProviderFlag('rapid-mlx', [])).toEqual({})
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8000/v1')
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('rapid-mlx')
+
+  expect(applyProviderFlag('lmstudio', [])).toEqual({})
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:1234/v1')
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBeUndefined()
+  expect(resolveActiveRouteIdFromEnv(process.env)).toBe('lmstudio')
+
+  // An unstamped generic port-8000 endpoint (e.g. vLLM) must not be treated
+  // as a stale Rapid-MLX preset default.
+  process.env.OPENAI_BASE_URL = 'http://localhost:8000/v1'
+  delete process.env.OPENCLAUDE_PROVIDER_ROUTE_ID
+  expect(applyProviderFlag('lmstudio', [])).toEqual({})
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8000/v1')
+})
+
+test('switching away from rapid-mlx preserves custom endpoints while clearing the rapid-mlx marker', () => {
+  process.env.OPENAI_BASE_URL = 'http://localhost:9000/v1'
+  expect(applyProviderFlag('rapid-mlx', [])).toEqual({})
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:9000/v1')
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('rapid-mlx')
+
+  expect(applyProviderFlag('openai', [])).toEqual({})
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:9000/v1')
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBeUndefined()
+})
+
+test.each(['https://proxy.example.com/v1', 'https://api.aimlapi.com/v1'])(
+  'switching to ChatGPT plan preserves Toolbox and MCP credential isolation for %s',
+  baseUrl => {
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+    process.env.OPENAI_BASE_URL = baseUrl
+    process.env.AIMLAPI_API_KEY = 'profile-key'
+    const canonical = baseUrl === 'https://api.aimlapi.com/v1'
+
+    expect(applyProviderFlag('chatgpt-plan', [])).toEqual({})
+    expect(aimlapiProvider.isConfigured()).toBe(canonical)
+    expect(hasAimlapiMcpCredential()).toBe(canonical)
+  },
+)
+
+test('switching an inherited proxied aimlapi profile to rapid-mlx clears proxy AIMLAPI_API_KEY, while canonical aimlapi keeps its key', () => {
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+  process.env.OPENAI_BASE_URL = 'https://proxy.example.com/v1'
+  process.env.AIMLAPI_API_KEY = 'proxy-only-key'
+
+  expect(applyProviderFlag('rapid-mlx', [])).toEqual({})
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('rapid-mlx')
+  expect(process.env.OPENAI_BASE_URL).toBe('https://proxy.example.com/v1')
+  expect(process.env.AIMLAPI_API_KEY).toBeUndefined()
+  expect(aimlapiProvider.isConfigured()).toBe(false)
+  expect(hasAimlapiMcpCredential()).toBe(false)
+
+  // Switching from a canonical AI/ML API profile keeps the official key
+  // available for Toolbox/MCP while replacing the canonical inference URL.
+  process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+  process.env.OPENAI_BASE_URL = 'https://api.aimlapi.com/v1'
+  process.env.AIMLAPI_API_KEY = 'canonical-aimlapi-key'
+
+  expect(applyProviderFlag('rapid-mlx', [])).toEqual({})
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('rapid-mlx')
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8000/v1')
+  expect(process.env.AIMLAPI_API_KEY).toBe('canonical-aimlapi-key')
+  expect(aimlapiProvider.isConfigured()).toBe(true)
+  expect(hasAimlapiMcpCredential()).toBe(true)
+
+  // A sentinel OPENAI_BASE_URL='null' paired with a canonical OPENAI_API_BASE
+  // resolves to the canonical AIMLAPI endpoint and must preserve the official key.
+  process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+  process.env.OPENAI_BASE_URL = 'null'
+  process.env.OPENAI_API_BASE = 'https://api.aimlapi.com/v1'
+  process.env.AIMLAPI_API_KEY = 'canonical-alias-key'
+
+  expect(applyProviderFlag('rapid-mlx', [])).toEqual({})
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('rapid-mlx')
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8000/v1')
+  expect(process.env.AIMLAPI_API_KEY).toBe('canonical-alias-key')
+  expect(aimlapiProvider.isConfigured()).toBe(true)
+  expect(hasAimlapiMcpCredential()).toBe(true)
+})
+
+test('switching a sentinel-only aimlapi profile to rapid-mlx keeps the key withheld', () => {
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+  process.env.OPENAI_BASE_URL = 'null'
+  process.env.AIMLAPI_API_KEY = 'sentinel-withheld-key'
+
+  expect(aimlapiProvider.isConfigured()).toBe(false)
+  expect(hasAimlapiMcpCredential()).toBe(false)
+
+  expect(applyProviderFlag('rapid-mlx', [])).toEqual({})
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('rapid-mlx')
+  expect(process.env.OPENAI_BASE_URL).toBe('http://localhost:8000/v1')
+  expect(process.env.AIMLAPI_API_KEY).toBeUndefined()
+  expect(aimlapiProvider.isConfigured()).toBe(false)
+  expect(hasAimlapiMcpCredential()).toBe(false)
+})
+
+test('provider flag preserves non-rapid-mlx route markers that guard proxied aimlapi and ollama profiles', () => {
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'aimlapi'
+  process.env.OPENAI_BASE_URL = 'https://proxy.example.com/v1'
+  process.env.AIMLAPI_API_KEY = 'proxy-only-key'
+
+  expect(applyProviderFlag('aimlapi', [])).toEqual({})
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('aimlapi')
+  expect(process.env.OPENAI_BASE_URL).toBe('https://proxy.example.com/v1')
+  expect(aimlapiProvider.isConfigured()).toBe(false)
+
+  process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+  process.env.OPENAI_BASE_URL = 'https://models.example.com/v1'
+  expect(applyProviderFlag('ollama', [])).toEqual({})
+  expect(process.env.OPENCLAUDE_PROVIDER_ROUTE_ID).toBe('ollama')
 })
 
 

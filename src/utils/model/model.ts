@@ -37,13 +37,19 @@ import { capitalize } from '../stringUtils.js'
 import { DEFAULT_GEMINI_MODEL } from '../providerProfile.js'
 import { getAntModelOverrideConfig, resolveAntModel } from './antModels.js'
 import { getRouteDefaultModel, resolveActiveRouteIdFromEnv } from '../../integrations/routeMetadata.js'
+import {
+  canonicalClaude5ModelId,
+  modelRejectsDisabledThinking,
+  modelRejectsForcedToolChoice,
+  modelRejectsSamplingParameters,
+} from './modelIdMatch.js'
 
 export type ModelShortName = string
 export type ModelName = string
 export type ModelSetting = ModelName | ModelAlias | null
 
 function getMiniMaxModelEnv(): string | undefined {
-  return isEnvTruthy(process.env.CLAUDE_CODE_USE_OPENAI)
+  return isEnvTruthy(process.env.OPENCLAUDE_USE_OPENAI)
     ? process.env.OPENAI_MODEL
     : process.env.ANTHROPIC_MODEL || process.env.OPENAI_MODEL
 }
@@ -90,7 +96,7 @@ export function getSmallFastModel(): ModelName {
   }
   // For Gemini provider, use a fast model
   if (getAPIProvider() === 'gemini') {
-    return process.env.GEMINI_MODEL || 'gemini-2.0-flash-lite'
+    return process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite'
   }
   // Gemini on Vertex AI: keep requests inside the same provider so background
   // helper tasks don't try a non-existent Claude name on the Vertex endpoint.
@@ -170,7 +176,7 @@ export function getUserSpecifiedModelSetting(): ModelSetting | undefined {
     // cross-provider leaks (e.g. ANTHROPIC_MODEL sent to the OpenAI API).
     //
     // All OpenAI-shim providers (openai, codex, github, nvidia-nim, minimax)
-    // set CLAUDE_CODE_USE_OPENAI=1 + OPENAI_MODEL via
+    // set OPENCLAUDE_USE_OPENAI=1 + OPENAI_MODEL via
     // applyProviderProfileToProcessEnv. Earlier this check only included
     // openai/github — codex/nvidia-nim/minimax fell through to the stale
     // settings.model, so switching from (say) Moonshot to Codex kept firing
@@ -242,11 +248,11 @@ export function getDefaultOpusModel(): ModelName {
   }
   // Gemini provider
   if (getAPIProvider() === 'gemini') {
-    return process.env.GEMINI_MODEL || 'gemini-2.5-pro'
+    return process.env.GEMINI_MODEL || 'gemini-3.8-flash'
   }
   // Gemini on Vertex AI
   if (getAPIProvider() === 'gemini-vertex') {
-    return process.env.GEMINI_VERTEX_MODEL || 'gemini-2.5-pro'
+    return process.env.GEMINI_VERTEX_MODEL || DEFAULT_GEMINI_VERTEX_MODEL
   }
   // Mistral provider
   if (getAPIProvider() === 'mistral') {
@@ -364,7 +370,7 @@ export function getDefaultHaikuModel(): ModelName {
   }
   // Gemini provider
   if (getAPIProvider() === 'gemini') {
-    return process.env.GEMINI_MODEL || 'gemini-2.0-flash-lite'
+    return process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite'
   }
   // Gemini on Vertex AI — Claude haiku is not available on this endpoint.
   if (getAPIProvider() === 'gemini-vertex') {
@@ -541,6 +547,10 @@ export function getDefaultMainLoopModel(): ModelName {
  */
 export function firstPartyNameToCanonical(name: ModelName): ModelShortName {
   name = name.toLowerCase()
+  const claude5 = canonicalClaude5ModelId(name)
+  if (claude5) {
+    return claude5
+  }
   // Special cases for Claude 4+ models to differentiate versions
   // Order matters: check more specific versions first (4-8 before 4-7 before 4-6 before 4-5 before 4)
   if (name.includes('claude-opus-4-8')) {
@@ -611,6 +621,36 @@ export function getCanonicalName(fullModelName: ModelName): ModelShortName {
   // Resolve overridden model IDs (e.g. Bedrock ARNs) back to canonical names.
   // resolved is always a 1P-format ID, so firstPartyNameToCanonical can handle it.
   return firstPartyNameToCanonical(resolveOverriddenModel(fullModelName))
+}
+
+/**
+ * Override-aware capability checks: inspect both the literal model id and its
+ * `getCanonicalName()` result so opaque `modelOverrides` targets (such as
+ * Bedrock inference-profile ARNs) inherit the underlying model's API rules
+ * while keeping the provider-specific id for outgoing requests.
+ */
+export function isForcedToolChoiceRejected(model: ModelName): boolean {
+  const normalizedModel = normalizeModelStringForAPI(model)
+  return (
+    modelRejectsForcedToolChoice(model) ||
+    modelRejectsForcedToolChoice(getCanonicalName(normalizedModel))
+  )
+}
+
+export function isSamplingParametersRejected(model: ModelName): boolean {
+  const normalizedModel = normalizeModelStringForAPI(model)
+  return (
+    modelRejectsSamplingParameters(model) ||
+    modelRejectsSamplingParameters(getCanonicalName(normalizedModel))
+  )
+}
+
+export function isDisabledThinkingRejected(model: ModelName): boolean {
+  const normalizedModel = normalizeModelStringForAPI(model)
+  return (
+    modelRejectsDisabledThinking(model) ||
+    modelRejectsDisabledThinking(getCanonicalName(normalizedModel))
+  )
 }
 
 // @[MODEL LAUNCH]: Update the default model description strings shown to users.
@@ -739,6 +779,22 @@ export function getPublicModelDisplayName(model: ModelName): string | null {
       return copilotModelNames[model]
     }
     return null
+  }
+  switch (canonicalClaude5ModelId(model)) {
+    case 'claude-fable-5-2':
+      return 'Fable 5.2'
+    case 'claude-opus-5-5':
+      return 'Opus 5.5'
+    case 'claude-opus-5':
+      return 'Opus 5'
+    case 'claude-sonnet-5-5':
+      return 'Sonnet 5.5'
+    case 'claude-sonnet-5':
+      return 'Sonnet 5'
+    case 'claude-haiku-5-5':
+      return 'Haiku 5.5'
+    default:
+      break
   }
   switch (model) {
     case 'gpt-5.6-sol':
@@ -872,7 +928,7 @@ export function parseUserSpecifiedModel(
   // The tag must ALWAYS be stripped before alias/model matching, otherwise an
   // aliased request like `sonnet[1m]` fails to resolve to its base model. Whether
   // to re-append the tag depends on has1mContext, which returns false when 1M is
-  // disabled (CLAUDE_CODE_DISABLE_1M_CONTEXT) — in that case the request resolves
+  // disabled (OPENCLAUDE_DISABLE_1M_CONTEXT) — in that case the request resolves
   // to the base model with the tag dropped, not left as an unresolved alias.
   const hasTagSyntax = /\[1m]$/i.test(normalizedModel)
   const has1mTag = has1mContext(normalizedModel)
@@ -885,7 +941,7 @@ export function parseUserSpecifiedModel(
   // ANTHROPIC_DEFAULT_SONNET_MODEL=Deploy[1m] baked into getDefaultSonnetModel().
   // Strip whatever tag is present, then re-attach [1m] only when a tag was
   // requested (on the user input OR the resolved default) AND 1M context is
-  // enabled. This guarantees CLAUDE_CODE_DISABLE_1M_CONTEXT drops the tag no
+  // enabled. This guarantees OPENCLAUDE_DISABLE_1M_CONTEXT drops the tag no
   // matter where it came from, while still honoring an env default's opt-in.
   const applyOneMTag = (resolved: ModelName): ModelName => {
     const base = resolved.replace(/\[1m]$/i, '').trim()
@@ -1043,7 +1099,7 @@ function isLegacyOpusFirstParty(model: string): boolean {
  * Opt-out for the legacy Opus 4.0/4.1 → current Opus remap.
  */
 export function isLegacyModelRemapEnabled(): boolean {
-  return !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP)
+  return !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_LEGACY_MODEL_REMAP)
 }
 
 export function modelDisplayString(model: ModelSetting): string {
@@ -1071,6 +1127,22 @@ export function getMarketingNameForModel(modelId: string): string | undefined {
 
   const has1m = modelId.toLowerCase().includes('[1m]')
   const canonical = getCanonicalName(modelId)
+  switch (canonicalClaude5ModelId(canonical)) {
+    case 'claude-fable-5-2':
+      return 'Fable 5.2'
+    case 'claude-opus-5-5':
+      return 'Opus 5.5'
+    case 'claude-opus-5':
+      return 'Opus 5'
+    case 'claude-sonnet-5-5':
+      return 'Sonnet 5.5'
+    case 'claude-sonnet-5':
+      return 'Sonnet 5'
+    case 'claude-haiku-5-5':
+      return 'Haiku 5.5'
+    default:
+      break
+  }
 
   if (canonical.includes('claude-opus-4-8')) {
     return has1m ? 'Opus 4.8 (with 1M context)' : 'Opus 4.8'

@@ -117,7 +117,11 @@ import {
 import { clearStartupProviderOverrides } from '../utils/providerStartupOverrides.js'
 import { redactSensitiveInfo, redactUrlForDisplay } from '../utils/redaction.js'
 import { registerCleanup } from '../utils/cleanupRegistry.js'
-import { PROVIDER_SELECTION_FLAGS } from '../utils/providerSelectionFlags.js'
+import {
+  PROVIDER_SELECTION_FLAGS,
+  clearProviderSelectionFlags,
+  legacyProviderSelectionFlag,
+} from '../utils/providerSelectionFlags.js'
 import { updateSettingsForSource } from '../utils/settings/settings.js'
 import {
   type OptionWithDescription,
@@ -126,6 +130,8 @@ import {
 import { Pane } from './design-system/Pane.js'
 import { Spinner } from './Spinner.js'
 import TextInput from './TextInput.js'
+import { ChatGPTPlanSetup } from './ChatGPTPlanSetup.js'
+import chatGPTPlan from '../integrations/vendors/chatgpt-plan.js'
 import { useCodexOAuthFlow } from './useCodexOAuthFlow.js'
 import { useXaiOAuthFlow } from './useXaiOAuthFlow.js'
 
@@ -147,6 +153,8 @@ type Screen =
   | 'select-preset'
   | 'select-ollama-model'
   | 'select-atomic-chat-model'
+  | 'openai-auth'
+  | 'chatgpt-plan'
   | 'codex-oauth'
   | 'xai-oauth'
   | 'form'
@@ -339,7 +347,9 @@ function canUseStreamlinedPresetFlow(draft: ProviderDraft): boolean {
 
 function profileSummary(profile: ProviderProfile, isActive: boolean): string {
   const activeSuffix = isActive ? ' (active)' : ''
-  const keyInfo = profile.apiKey ? 'key set' : 'no key'
+  const keyInfo = profile.provider === 'chatgpt-plan'
+    ? 'ChatGPT OAuth'
+    : profile.apiKey ? 'key set' : 'no key'
   const routeId = resolveProfileRoute(profile.provider).routeId
   const providerKind = getRouteProviderTypeLabel(routeId)
   const models = parseModelList(profile.model)
@@ -412,7 +422,7 @@ function isGithubProviderAvailable(
   credentialSource: GithubCredentialSource,
   processEnv: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_GITHUB)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB)) {
     return true
   }
   return credentialSource !== 'none'
@@ -421,7 +431,7 @@ function isGithubProviderAvailable(
 function getGithubProviderModel(
   processEnv: NodeJS.ProcessEnv = process.env,
 ): string {
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_GITHUB)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB)) {
     return processEnv.OPENAI_MODEL?.trim() || GITHUB_PROVIDER_DEFAULT_MODEL
   }
   return GITHUB_PROVIDER_DEFAULT_MODEL
@@ -942,7 +952,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
   const inputColumns = Math.max(20, Math.min(80, terminalColumns - 4))
   const setAppState = useSetAppState()
   const initialGithubCredentialSource = getGithubCredentialSourceFromEnv()
-  const initialIsGithubActive = isEnvTruthy(process.env.CLAUDE_CODE_USE_GITHUB)
+  const initialIsGithubActive = isEnvTruthy(process.env.OPENCLAUDE_USE_GITHUB)
   const initialHasGithubCredential = initialGithubCredentialSource !== 'none'
 
   // Deferred initialization: useState initializers run synchronously during
@@ -1161,6 +1171,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
   const isNonAnthropicProviderActive = isGithubActive || activeProfileId != null
   const canSwitchActiveProvider =
     hasSelectableProviders || isNonAnthropicProviderActive
+  const planProfile = profiles.find(profile => profile.provider === 'chatgpt-plan')
   const menuOptions = React.useMemo(
     () => [
       {
@@ -1186,6 +1197,13 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
         description: 'Remove a provider profile',
         disabled: !hasSelectableProviders,
       },
+      ...(planProfile && !isBareMode()
+        ? [{
+            value: 'logout-chatgpt-plan',
+            label: 'Disconnect ChatGPT plan',
+            description: 'Remove the plan profile and sign out without affecting Codex',
+          }]
+        : []),
       ...(hasStoredCodexOAuthCredentials
         ? [
             {
@@ -1214,6 +1232,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       hasSelectableProviders,
       canSwitchActiveProvider,
       hasProfiles,
+      planProfile,
       hasStoredCodexOAuthCredentials,
       hasStoredXaiOAuthCredentials,
     ],
@@ -1221,7 +1240,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
 
   const refreshGithubProviderState = React.useCallback((): void => {
     const envCredentialSource = getGithubCredentialSourceFromEnv()
-    const githubActive = isEnvTruthy(process.env.CLAUDE_CODE_USE_GITHUB)
+    const githubActive = isEnvTruthy(process.env.OPENCLAUDE_USE_GITHUB)
     const canResolveFromEnv = githubActive || envCredentialSource !== 'none'
 
     if (canResolveFromEnv) {
@@ -1243,7 +1262,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
 
       setGithubCredentialSource(credentialSource)
       setGithubProviderAvailable(isGithubProviderAvailable(credentialSource))
-      setIsGithubActive(isEnvTruthy(process.env.CLAUDE_CODE_USE_GITHUB))
+      setIsGithubActive(isEnvTruthy(process.env.OPENCLAUDE_USE_GITHUB))
       setIsGithubCredentialSourceResolved(true)
     })()
   }, [])
@@ -1578,13 +1597,13 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
         // profiles for later re-selection (#1426).
         clearActiveProviderProfile()
         // clearActiveProviderProfile clears the managed provider flags (e.g.
-        // CLAUDE_CODE_USE_GITHUB) but not a GitHub Models token hydrated into the
+        // OPENCLAUDE_USE_GITHUB) but not a GitHub Models token hydrated into the
         // session from secure storage. Drop that hydrated token + marker so the
         // built-in Anthropic session does not keep a GitHub credential around,
         // mirroring the GitHub delete path; a user-supplied token is preserved.
         clearHydratedGithubModelsTokenFromEnv(readGithubModelsToken())
         // Clear any startup provider override persisted in user settings
-        // (CLAUDE_CODE_USE_OPENAI, OPENAI_BASE_URL, provider API keys, ...) so a
+        // (OPENCLAUDE_USE_OPENAI, OPENAI_BASE_URL, provider API keys, ...) so a
         // restart does not replay the third-party provider. The saved-profile
         // and GitHub activation paths perform the same cleanup; surface any
         // failure as a warning the same way the saved-profile path does.
@@ -1718,14 +1737,22 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     // Clear every provider-selection flag except GitHub from the central list
     // so a previously selected provider (e.g. Gemini Vertex, checked before the
     // GitHub branch in getAnthropicClient) can't keep routing after switching.
+    // Include the legacy CLAUDE_CODE_USE_* aliases: they stay valid during the
+    // rename, so a settings/env entry left in that spelling would re-select the
+    // old provider on the next read.
     const clearedSelectionFlags = Object.fromEntries(
-      PROVIDER_SELECTION_FLAGS.filter(
-        flag => flag !== 'CLAUDE_CODE_USE_GITHUB',
-      ).map(flag => [flag, undefined]),
+      [
+        ...PROVIDER_SELECTION_FLAGS.filter(
+          flag => flag !== 'OPENCLAUDE_USE_GITHUB',
+        ),
+        ...PROVIDER_SELECTION_FLAGS.filter(
+          flag => flag !== 'OPENCLAUDE_USE_GITHUB',
+        ).map(legacyProviderSelectionFlag),
+      ].map(flag => [flag, undefined]),
     )
     const { error } = updateSettingsForSource('userSettings', {
       env: {
-        CLAUDE_CODE_USE_GITHUB: '1',
+        OPENCLAUDE_USE_GITHUB: '1',
         OPENAI_MODEL: GITHUB_PROVIDER_DEFAULT_MODEL,
         // `undefined` instructs the merge to clear these keys from saved
         // settings. EnvironmentVariablesSchema coerces to string, so we route
@@ -1744,7 +1771,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       return error.message
     }
 
-    process.env.CLAUDE_CODE_USE_GITHUB = '1'
+    process.env.OPENCLAUDE_USE_GITHUB = '1'
     process.env.OPENAI_MODEL = GITHUB_PROVIDER_DEFAULT_MODEL
     delete process.env.OPENAI_API_KEYS
     delete process.env.OPENAI_API_KEY
@@ -1753,11 +1780,11 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     delete process.env.OPENAI_ORGANIZATION
     delete process.env.OPENAI_BASE_URL
     delete process.env.OPENAI_API_BASE
-    for (const flag of PROVIDER_SELECTION_FLAGS) {
-      if (flag !== 'CLAUDE_CODE_USE_GITHUB') delete process.env[flag]
-    }
-    delete process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED
-    delete process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID
+    // Clear every provider-selection flag except GitHub (canonical and legacy
+    // spellings) so a stale CLAUDE_CODE_USE_* shell export can't keep routing.
+    clearProviderSelectionFlags(process.env, 'OPENCLAUDE_USE_GITHUB')
+    delete process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED
+    delete process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID
     delete process.env[GITHUB_MODELS_HYDRATED_ENV_MARKER]
 
     hydrateGithubModelsTokenFromSecureStorage()
@@ -1773,7 +1800,9 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
 
     const { error } = updateSettingsForSource('userSettings', {
       env: {
-        CLAUDE_CODE_USE_GITHUB: undefined as unknown as string,
+        OPENCLAUDE_USE_GITHUB: undefined as unknown as string,
+        [legacyProviderSelectionFlag('OPENCLAUDE_USE_GITHUB')]:
+          undefined as unknown as string,
         OPENAI_MODEL: undefined as unknown as string,
         OPENAI_BASE_URL: undefined as unknown as string,
         OPENAI_API_BASE: undefined as unknown as string,
@@ -1783,7 +1812,8 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       return error.message
     }
 
-    delete process.env.CLAUDE_CODE_USE_GITHUB
+    delete process.env.OPENCLAUDE_USE_GITHUB
+    delete process.env[legacyProviderSelectionFlag('OPENCLAUDE_USE_GITHUB')]
     // Undo any GitHub Models token hydrated into the session from secure
     // storage and drop the marker. Use the shared helper so both hydration
     // modes are reverted: GITHUB_TOKEN and the copilot_key blob's
@@ -1898,6 +1928,11 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       return
     }
 
+    if (existing.provider === 'chatgpt-plan') {
+      setEditingProfileId(profileId)
+      setScreen('chatgpt-plan')
+      return
+    }
     const nextDraft = toDraft(existing)
     setEditingProfileId(profileId)
     setDraftProvider(existing.provider ?? 'openai')
@@ -1993,6 +2028,10 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       return
     }
 
+    // Adding the plan again reuses its single grant and saved profile.
+    if (provider === 'chatgpt-plan' && profileId && !editingProfileId) {
+      setActiveProviderProfile(saved.id)
+    }
     const isActiveSavedProfile = getActiveProviderProfile()?.id === saved.id
     if (isActiveSavedProfile) {
       setAppState(prev => ({
@@ -2466,7 +2505,9 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       return {
         value: preset,
         label: getPresetLabel(preset, metadata.label, { badge: metadata.badge }),
-        description: metadata.description,
+        description: preset === 'openai' && !isBareMode()
+          ? 'Use an API key or sign in with your ChatGPT plan'
+          : metadata.description,
       }
     })
 
@@ -2525,6 +2566,11 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
           onChange={(value: string) => {
             if (value === 'skip') {
               closeWithCancelled('Provider setup skipped')
+              return
+            }
+            if (value === 'openai' && !isBareMode()) {
+              setEditingProfileId(null)
+              setScreen('openai-auth')
               return
             }
             if (value === 'codex-oauth') {
@@ -4040,6 +4086,9 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
                   setScreen('select-delete')
                 }
                 break
+              case 'logout-chatgpt-plan':
+                void disconnectPlan()
+                break
               case 'logout-codex-oauth': {
                 const cleared = clearCodexCredentials()
                 if (!cleared.success) {
@@ -4212,11 +4261,65 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     )
   }
 
+  async function disconnectPlan(): Promise<void> {
+    setStatusMessage('Disconnecting ChatGPT plan...')
+    setIsActivating(true)
+    try {
+      const { disconnectChatGPTPlan } = await import('../utils/providerProfiles.js')
+      const revoked = await disconnectChatGPTPlan()
+      setStatusMessage(revoked
+        ? 'ChatGPT plan disconnected.'
+        : 'Signed out locally. Confirm disconnection in ChatGPT Settings.')
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      refreshProfiles()
+      setIsActivating(false)
+      returnToMenu()
+    }
+  }
+
+  function savePlanModel(model: string): void {
+    persistDraft({
+      name: chatGPTPlan.label,
+      baseUrl: chatGPTPlan.defaultBaseUrl,
+      model,
+      apiKey: '',
+      apiFormat: 'auto',
+      authHeader: '',
+      authHeaderValue: '',
+      customHeaders: '',
+    }, chatGPTPlan.id, planProfile?.id ?? null)
+  }
+
   let content: React.ReactNode
 
   switch (screen) {
     case 'select-preset':
       content = renderPresetSelection()
+      break
+    case 'openai-auth':
+      content = (
+        <Box flexDirection="column" gap={1}>
+          <Text bold color="remember">How do you want to use OpenAI?</Text>
+          <Select
+            options={[
+              { value: 'key', label: 'OpenAI API key', description: 'Bill your OpenAI Platform account' },
+              { value: 'plan', label: 'ChatGPT plan', description: 'Continue with ChatGPT and use your plan on the public Responses API' },
+            ]}
+            onChange={value => value === 'key' ? startCreateFromPreset('openai') : setScreen('chatgpt-plan')}
+            onCancel={() => setScreen('select-preset')}
+          />
+        </Box>
+      )
+      break
+    case 'chatgpt-plan':
+      content = (
+        <ChatGPTPlanSetup
+          onBack={() => setScreen(editingProfileId ? 'select-edit' : 'openai-auth')}
+          onSelect={savePlanModel}
+        />
+      )
       break
     case 'select-ollama-model':
       content = renderOllamaSelection()
@@ -4465,6 +4568,10 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
             return
           }
 
+          if (planProfile?.id === profileId) {
+            void disconnectPlan()
+            return
+          }
           const deletedCodexOAuthProfile =
             findCodexOAuthProfile(
               profiles,
@@ -4534,7 +4641,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
         </Box>
       ) : isActivating ? (
         <Box flexDirection="column" gap={1}>
-          <Text color="remember" bold>Activating provider...</Text>
+          <Text color="remember" bold>{statusMessage}</Text>
           <Text dimColor>Please wait while the provider is being configured.</Text>
         </Box>
       ) : (

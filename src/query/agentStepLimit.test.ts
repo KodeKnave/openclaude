@@ -2,6 +2,7 @@ type QueryEvent = ReturnType<typeof query> extends AsyncGenerator<infer Event> ?
 import { describe, expect, spyOn, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
 import { snapshotEnv } from '../test/envSnapshot.js'
+import { createToolFixture } from '../test/toolFixtures.js'
 import { REAL_PROVIDER_TEST_CHILD_ENV, REAL_PROVIDER_TEST_TIMEOUT_MS, runTestFileWithRealProviders } from '../test/providerModuleIsolation.js'
 import { createElement } from 'react'
 import { z } from 'zod/v4'
@@ -163,6 +164,55 @@ async function drain(params: QueryParams): Promise<{
   }
 }
 
+test('a mid-query refresh publishes and executes the same Code Mode tool contract', async () => {
+  const { REPLTool } = await import('../tools/REPLTool/REPLTool.js')
+  const mcpTool = createToolFixture(z.object({}), {
+    name: 'mcp__test__lookup',
+    isMcp: true,
+  })
+  let turn = 0
+  const params = makeParams(async function* ({ tools, options, messages }) {
+    turn += 1
+    if (turn === 1) {
+      expect(options.replPrimitiveToolNames).toEqual(['Read'])
+      expect(tools).not.toContain(mcpTool)
+      yield createAssistantMessage({
+        content: [{ type: 'tool_use', id: 'toolu_refresh_echo', name: 'Echo', input: { text: 'connect' } }],
+      })
+    } else if (turn === 2) {
+      expect(options.replPrimitiveToolNames).toEqual(['Edit'])
+      expect(tools).toContain(mcpTool)
+      yield createAssistantMessage({
+        content: [{
+          type: 'tool_use',
+          id: 'toolu_refresh_repl',
+          name: 'REPL',
+          input: { code: 'return [typeof Read, typeof Edit, typeof mcp__test__lookup].join(",")' },
+        }],
+      })
+    } else {
+      const result = messages.flatMap(message =>
+        typeof message.message.content === 'string' ? [] : message.message.content,
+      ).find(block =>
+        block.type === 'tool_result' && block.tool_use_id === 'toolu_refresh_repl',
+      )
+      expect(result).toMatchObject({
+        content: expect.stringContaining('result: "undefined,function,function"'),
+      })
+      yield createAssistantMessage({ content: 'done' })
+    }
+  }, [echoTool, REPLTool])
+  params.toolUseContext.options.replPrimitiveToolNames = ['Read']
+  params.toolUseContext.options.refreshTools = () => ({
+    tools: [echoTool, REPLTool, mcpTool],
+    replPrimitiveToolNames: ['Edit'],
+  })
+
+  const { returned } = await drain(params)
+  expect(returned.reason).toBe('completed')
+  expect(turn).toBe(3)
+})
+
 function makeAliasParent(callModel: QueryDeps['callModel']): QueryParams {
   const params = makeParams(callModel)
   delete params.toolUseContext.agentId
@@ -178,7 +228,7 @@ function gatewayEffort(requestModel: string): string | undefined {
   return resolveProviderRequest({
     model: requestModel,
     processEnv: {
-      CLAUDE_CODE_USE_OPENAI: '1',
+      OPENCLAUDE_USE_OPENAI: '1',
       OPENAI_BASE_URL: 'https://gateway.example/v1',
       OPENAI_API_KEY: 'test-key',
     },
@@ -302,7 +352,7 @@ describe('fork request selection at context boundaries', () => {
     const { tmpdir } = await import('node:os')
     const { join } = await import('node:path')
     const scratch = await mkdtemp(join(tmpdir(), 'query-provider-switch-'))
-    const environment = { CLAUDE_CODE_USE_OPENAI: '1', OPENAI_BASE_URL: 'https://gateway.example/v1', OPENAI_MODEL: 'gateway-only', OPENAI_API_KEY: 'test-key' }
+    const environment = { OPENCLAUDE_USE_OPENAI: '1', OPENAI_BASE_URL: 'https://gateway.example/v1', OPENAI_MODEL: 'gateway-only', OPENAI_API_KEY: 'test-key' }
     // Snapshot exactly the keys the real clear helper removes, plus our inputs.
     const cleared = { ...process.env }
     providerProfiles.clearProviderProfileEnvFromProcessEnv(cleared)
@@ -617,7 +667,7 @@ describe('fork request selection at context boundaries', () => {
         ? { smartRouting: { enabled: true, simpleModel: 'gpt-4o', strongModel: 'gpt-4o' } } : {},
     })
     params.toolUseContext.options.tools = [echoTool]
-    params.toolUseContext.options.refreshTools = () => [echoTool]
+    params.toolUseContext.options.refreshTools = () => ({ tools: [echoTool] })
     params.deps = { ...params.deps!, autocompact: async (_messages, context) => {
       budgets.push(context.options.mainLoopModel)
       return { wasCompacted: false }
@@ -684,7 +734,7 @@ describe('fork request selection at context boundaries', () => {
     })
     params.querySource = 'repl_main_thread'
     params.toolUseContext.options.tools = [echoTool]
-    params.toolUseContext.options.refreshTools = () => refresh ? [echoTool] : params.toolUseContext.options.tools
+    params.toolUseContext.options.refreshTools = () => ({ tools: refresh ? [echoTool] : params.toolUseContext.options.tools })
     const forkQuery = spyOn(queryModule, 'query').mockImplementation(input => originalQuery({ ...input, deps: params.deps }))
     registerPostSamplingHook(context => {
       if (context.toolUseContext.agentId || hookWork) return
@@ -745,7 +795,7 @@ describe('fork request selection at context boundaries', () => {
         ? { smartRouting: { enabled: true, simpleModel: route, strongModel: route } } : {},
     })
     params.toolUseContext.options.tools = [echoTool]
-    params.toolUseContext.options.refreshTools = () => [echoTool]
+    params.toolUseContext.options.refreshTools = () => ({ tools: [echoTool] })
     if (fixed) params.toolUseContext.options.providerOverride = {
       model: route!, baseURL: 'https://provider-a.example/v1', apiKey: 'test-key',
     }
@@ -797,7 +847,7 @@ describe('fork request selection at context boundaries', () => {
 
   test.each(['accepted', 'fresh', 'nested'] as const)('fork model budgets retain concrete identity: %s', async source => {
     const environment = {
-      CLAUDE_CODE_USE_OPENAI: '1',
+      OPENCLAUDE_USE_OPENAI: '1',
       OPENAI_BASE_URL: 'https://gateway.example/v1',
       OPENAI_API_KEY: 'test-key',
       DISABLE_AUTO_COMPACT: '1',
@@ -1134,7 +1184,7 @@ describe('agent step limits', () => {
         const resolved = resolveProviderRequest({
           model: options.requestModel ?? options.model,
           processEnv: {
-            CLAUDE_CODE_USE_OPENAI: '1',
+            OPENCLAUDE_USE_OPENAI: '1',
             OPENAI_BASE_URL: 'https://gateway.example/v1',
             OPENAI_API_KEY: 'test-key',
           },

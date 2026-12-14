@@ -12,6 +12,11 @@ import {
 } from '../test/sharedMutationLock.js'
 import type { NormalizedMessage } from '../types/message.js'
 import { snapshotEnv } from '../test/envSnapshot.js'
+import {
+  getReplModeConversationOverride,
+  setReplModeEnabledForSession,
+  setReplModeForConversation,
+} from '../tools/REPLTool/constants.js'
 
 const nonce = `${Date.now()}-${Math.random()}`
 const realProviders = {
@@ -41,22 +46,22 @@ function assistantThinkingMessage(): NormalizedMessage {
 }
 
 const tempDirs: string[] = []
-const originalSimple = process.env.CLAUDE_CODE_SIMPLE
+const originalSimple = process.env.OPENCLAUDE_SIMPLE
 const providerEnvKeys = [
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_MISTRAL',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_OPENAI',
-  'CLAUDE_CODE_USE_FOUNDRY',
+  'OPENCLAUDE_USE_GEMINI',
+  'OPENCLAUDE_USE_MISTRAL',
+  'OPENCLAUDE_USE_GITHUB',
+  'OPENCLAUDE_USE_BEDROCK',
+  'OPENCLAUDE_USE_VERTEX',
+  'OPENCLAUDE_USE_OPENAI',
+  'OPENCLAUDE_USE_FOUNDRY',
   'OPENAI_MODEL',
   'OPENAI_BASE_URL',
   'OPENAI_API_BASE',
   'NVIDIA_NIM',
   'MINIMAX_API_KEY',
   'XAI_API_KEY',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED',
 ] as const
 const originalProviderEnv = Object.fromEntries(
   providerEnvKeys.map(key => [key, process.env[key]]),
@@ -166,9 +171,9 @@ afterEach(async () => {
     mock.module('./udsClient.js', () => realUdsClient)
     mock.module('./model/providers.js', () => realProviders)
     if (originalSimple === undefined) {
-      delete process.env.CLAUDE_CODE_SIMPLE
+      delete process.env.OPENCLAUDE_SIMPLE
     } else {
-      process.env.CLAUDE_CODE_SIMPLE = originalSimple
+      process.env.OPENCLAUDE_SIMPLE = originalSimple
     }
     for (const key of providerEnvKeys) {
       const value = originalProviderEnv[key]
@@ -178,6 +183,7 @@ afterEach(async () => {
         process.env[key] = value
       }
     }
+    setReplModeEnabledForSession(false)
     await Promise.all(
       tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })),
     )
@@ -191,11 +197,11 @@ async function importFreshConversationRecovery() {
   mock.module('./model/providers.js', () => ({
     ...realProviders,
     getAPIProvider: () => {
-      if (process.env.CLAUDE_CODE_USE_GITHUB) return 'github'
-      if (process.env.CLAUDE_CODE_USE_OPENAI) return 'openai'
-      if (process.env.CLAUDE_CODE_USE_BEDROCK) return 'bedrock'
-      if (process.env.CLAUDE_CODE_USE_VERTEX) return 'vertex'
-      if (process.env.CLAUDE_CODE_USE_FOUNDRY) return 'foundry'
+      if (process.env.OPENCLAUDE_USE_GITHUB) return 'github'
+      if (process.env.OPENCLAUDE_USE_OPENAI) return 'openai'
+      if (process.env.OPENCLAUDE_USE_BEDROCK) return 'bedrock'
+      if (process.env.OPENCLAUDE_USE_VERTEX) return 'vertex'
+      if (process.env.OPENCLAUDE_USE_FOUNDRY) return 'foundry'
       return 'firstParty'
     },
   }))
@@ -209,8 +215,76 @@ function clearProviderEnv(): void {
   }
 }
 
+test('interruption detection ignores completed virtual REPL rows but keeps them', async () => {
+  const prompt = user(id(70), 'run a script')
+  const replUse = {
+    ...assistant(id(71), '', id(70)),
+    message: {
+      ...assistant(id(71), '', id(70)).message,
+      content: [
+        {
+          type: 'tool_use',
+          id: 'repl-use-interrupted',
+          name: 'REPL',
+          input: { code: 'await Read({file_path:"a.ts"})' },
+        },
+      ],
+    },
+  }
+  const innerUse = {
+    ...assistant(id(72), '', id(71)),
+    isVirtual: true,
+    message: {
+      ...assistant(id(72), '', id(71)).message,
+      content: [
+        {
+          type: 'tool_use',
+          id: 'inner-use-completed',
+          name: 'Read',
+          input: { file_path: 'a.ts' },
+        },
+      ],
+    },
+  }
+  const innerResult = {
+    ...user(id(73), '', id(72)),
+    isVirtual: true,
+    message: {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: 'inner-use-completed',
+          content: 'inner output',
+          is_error: false,
+        },
+      ],
+    },
+  }
+  const { deserializeMessagesWithInterruptDetection } =
+    await importFreshConversationRecovery()
+
+  const result = deserializeMessagesWithInterruptDetection([
+    prompt,
+    replUse,
+    innerUse,
+    innerResult,
+  ] as never)
+
+  expect(
+    result.messages.some(m => m.uuid === id(72) && m.isVirtual === true),
+  ).toBe(true)
+  expect(
+    result.messages.some(m => m.uuid === id(73) && m.isVirtual === true),
+  ).toBe(true)
+  expect(result.turnInterruptionState.kind).toBe('interrupted_prompt')
+  if (result.turnInterruptionState.kind === 'interrupted_prompt') {
+    expect(result.turnInterruptionState.message.uuid).toBe(id(70))
+  }
+})
+
 test('loadConversationForResume accepts a small transcript from jsonl path', async () => {
-  process.env.CLAUDE_CODE_SIMPLE = '1'
+  process.env.OPENCLAUDE_SIMPLE = '1'
   const path = await writeJsonl(user(id(1), 'hello'))
   const { loadConversationForResume } = await importFreshConversationRecovery()
 
@@ -221,9 +295,9 @@ test('loadConversationForResume accepts a small transcript from jsonl path', asy
 })
 
 test('jsonl resume retains the selected main conversation, metadata, and write directory', async () => {
-  const restoreEnv = snapshotEnv(['CLAUDE_CODE_SIMPLE'])
+  const restoreEnv = snapshotEnv(['OPENCLAUDE_SIMPLE'])
   try {
-    process.env.CLAUDE_CODE_SIMPLE = '1'
+    process.env.OPENCLAUDE_SIMPLE = '1'
     const childSessionId = id(89)
     const path = await writeJsonlEntries([
       user(id(80), 'inherited prompt'),
@@ -248,7 +322,7 @@ test('jsonl resume retains the selected main conversation, metadata, and write d
 })
 
 test('loadConversationForResume preserves goal metadata from a loaded log option', async () => {
-  process.env.CLAUDE_CODE_SIMPLE = '1'
+  process.env.OPENCLAUDE_SIMPLE = '1'
   const goal = activeGoal('keep going after resume')
   const { loadConversationForResume } = await importFreshConversationRecovery()
 
@@ -272,7 +346,7 @@ test('loadConversationForResume preserves goal metadata from a loaded log option
 })
 
 test('loadConversationForResume preserves goal metadata from jsonl transcript path', async () => {
-  process.env.CLAUDE_CODE_SIMPLE = '1'
+  process.env.OPENCLAUDE_SIMPLE = '1'
   const goal = activeGoal('keep going after jsonl resume')
   const path = await writeJsonlEntries([
     {
@@ -335,7 +409,7 @@ test('findResumeLogByPrSelector selects the first non-sidechain PR match', async
 })
 
 test('loadConversationForResume rejects oversized reconstructed transcripts', async () => {
-  process.env.CLAUDE_CODE_SIMPLE = '1'
+  process.env.OPENCLAUDE_SIMPLE = '1'
   const hugeContent = 'x'.repeat(8 * 1024 * 1024 + 32 * 1024)
   const path = await writeJsonl(user(id(2), hugeContent))
   const {
@@ -356,8 +430,81 @@ test('loadConversationForResume rejects oversized reconstructed transcripts', as
   )
 })
 
+test('loadConversationForResume restores the prior mode override when resume fails after validation', async () => {
+  process.env.OPENCLAUDE_SIMPLE = '1'
+  setReplModeEnabledForSession(true)
+  setReplModeForConversation(false)
+  const hugeContent = 'x'.repeat(8 * 1024 * 1024 + 32 * 1024)
+  const { loadConversationForResume } = await importFreshConversationRecovery()
+  const log = {
+    date: ts,
+    messages: [user(id(2), hugeContent)],
+    value: 0,
+    created: new Date(ts),
+    modified: new Date(ts),
+    firstPrompt: 'big',
+    messageCount: 1,
+    isSidechain: false,
+    sessionId,
+    codeMode: true,
+  }
+
+  await expect(
+    loadConversationForResume(log as never, undefined),
+  ).rejects.toThrow('too large')
+  expect(getReplModeConversationOverride()).toBe(false)
+})
+
+test('loadConversationForResume keeps the transcript mode active after a compatible resume', async () => {
+  process.env.OPENCLAUDE_SIMPLE = '1'
+  setReplModeEnabledForSession(true)
+  setReplModeForConversation(false)
+  const { loadConversationForResume } = await importFreshConversationRecovery()
+  const log = {
+    date: ts,
+    messages: [user(id(3), 'small prompt')],
+    value: 0,
+    created: new Date(ts),
+    modified: new Date(ts),
+    firstPrompt: 'small prompt',
+    messageCount: 1,
+    isSidechain: false,
+    sessionId,
+    codeMode: true,
+  }
+
+  const result = await loadConversationForResume(log as never, undefined)
+
+  expect(result).not.toBeNull()
+  expect(getReplModeConversationOverride()).toBe(true)
+})
+
+test('loadConversationForResume validation failure never activates the transcript mode', async () => {
+  process.env.OPENCLAUDE_SIMPLE = '1'
+  setReplModeEnabledForSession(false)
+  setReplModeForConversation(false)
+  const { loadConversationForResume } = await importFreshConversationRecovery()
+  const log = {
+    date: ts,
+    messages: [user(id(4), 'small prompt')],
+    value: 0,
+    created: new Date(ts),
+    modified: new Date(ts),
+    firstPrompt: 'small prompt',
+    messageCount: 1,
+    isSidechain: false,
+    sessionId,
+    codeMode: true,
+  }
+
+  await expect(
+    loadConversationForResume(log as never, undefined),
+  ).rejects.toThrow('cannot be resumed with direct tools')
+  expect(getReplModeConversationOverride()).toBe(false)
+})
+
 test('collectLiveBackgroundSessionIds includes local registry sessions when UDS is empty', async () => {
-  process.env.CLAUDE_CODE_SIMPLE = '1'
+  process.env.OPENCLAUDE_SIMPLE = '1'
   const liveSessionId = '00000000-0000-4000-8000-000000000111'
   const staleSessionId = '00000000-0000-4000-8000-000000000222'
   const { collectLiveBackgroundSessionIds } =
@@ -382,7 +529,7 @@ test('collectLiveBackgroundSessionIds includes local registry sessions when UDS 
 })
 
 test('collectLiveBackgroundSessionIds falls back to registry sessions when UDS fails', async () => {
-  process.env.CLAUDE_CODE_SIMPLE = '1'
+  process.env.OPENCLAUDE_SIMPLE = '1'
   const liveSessionId = '00000000-0000-4000-8000-000000000333'
   const { collectLiveBackgroundSessionIds } =
     await importFreshConversationRecovery()
@@ -404,7 +551,7 @@ test('collectLiveBackgroundSessionIds falls back to registry sessions when UDS f
 })
 
 test('collectLiveBackgroundSessionIds falls back to UDS sessions when registry refresh fails', async () => {
-  process.env.CLAUDE_CODE_SIMPLE = '1'
+  process.env.OPENCLAUDE_SIMPLE = '1'
   const liveSessionId = '00000000-0000-4000-8000-000000000444'
   const interactiveSessionId = '00000000-0000-4000-8000-000000000555'
   const { collectLiveBackgroundSessionIds } =
@@ -432,7 +579,7 @@ test('collectLiveBackgroundSessionIds falls back to UDS sessions when registry r
 
 test('deserializeMessages preserves thinking blocks for GitHub native Claude transport', async () => {
   clearProviderEnv()
-  process.env.CLAUDE_CODE_USE_GITHUB = '1'
+  process.env.OPENCLAUDE_USE_GITHUB = '1'
   process.env.OPENAI_MODEL = 'claude-sonnet-4-6'
   const { deserializeMessages } = await importFreshConversationRecovery()
 
@@ -660,7 +807,7 @@ test('restoreSkillStateFromMessages restores only complete valid invoked skill r
 })
 
 test('loadConversationForResume keeps valid messages around a malformed attachment record', async () => {
-  process.env.CLAUDE_CODE_SIMPLE = '1'
+  process.env.OPENCLAUDE_SIMPLE = '1'
   const path = await writeJsonlEntries([
     user(id(60), 'before'),
     {
@@ -716,7 +863,7 @@ test('deserializeMessages preserves thinking blocks for DeepSeek 3P provider (#9
   // back"). preserveReasoningContent: true (from runtimeMetadata's DeepSeek
   // shim config inference) must opt the provider out of the 3P thinking strip.
   clearProviderEnv()
-  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
   process.env.OPENAI_BASE_URL = 'https://api.deepseek.com/v1'
   process.env.OPENAI_MODEL = 'deepseek-v4-flash'
   const { deserializeMessages } = await importFreshConversationRecovery()
@@ -744,7 +891,7 @@ test('stripThinkingBlocksIfProviderAllows preserves thinking for preserve-reason
   // Smart routing reuses this gate on a per-turn model swap. A preserve-reasoning
   // provider 400s if the thinking block is stripped, so the gate must leave it.
   clearProviderEnv()
-  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
   process.env.OPENAI_BASE_URL = 'https://api.deepseek.com/v1'
   process.env.OPENAI_MODEL = 'deepseek-v4-flash'
   const { stripThinkingBlocksIfProviderAllows } = await importFreshConversationRecovery()
@@ -756,7 +903,7 @@ test('stripThinkingBlocksIfProviderAllows preserves thinking for preserve-reason
 
 test('stripThinkingBlocksIfProviderAllows strips thinking for generic OpenAI 3P', async () => {
   clearProviderEnv()
-  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
   process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
   process.env.OPENAI_MODEL = 'gpt-5-mini'
   const { stripThinkingBlocksIfProviderAllows } = await importFreshConversationRecovery()
@@ -771,7 +918,7 @@ test('deserializeMessages still strips thinking blocks for generic OpenAI 3P (no
   // original strip behaviour from #248; thinking blocks were causing 400s
   // there, and the fix for #957 must not regress that path.
   clearProviderEnv()
-  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
   process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
   process.env.OPENAI_MODEL = 'gpt-5-mini'
   const { deserializeMessages } = await importFreshConversationRecovery()

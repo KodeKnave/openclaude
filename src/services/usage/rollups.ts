@@ -10,6 +10,7 @@ import {
 } from 'fs/promises'
 
 import { logForDebugging } from '../../utils/debug.js'
+import { getBuiltInPromptTier } from '../../utils/modelCost.js'
 import { lock } from '../../utils/lockfile.js'
 import { shouldSkipSessionPersistence } from '../../utils/sessionPersistencePolicy.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
@@ -38,7 +39,12 @@ const ROW_COUNTERS = [
   'input', 'output', 'cacheRead', 'cacheWrite', 'webSearch',
 ] as const
 
-function rowKey(event: Pick<UsageEvent, 'model' | 'route' | 'local' | 'source' | 'project' | 'fast'>): string {
+function rowKey(
+  event: Pick<
+    UsageRollupRow,
+    'model' | 'route' | 'local' | 'source' | 'project' | 'fast' | 'promptTier'
+  >,
+): string {
   return [
     event.model,
     event.route,
@@ -46,10 +52,11 @@ function rowKey(event: Pick<UsageEvent, 'model' | 'route' | 'local' | 'source' |
     event.source,
     event.project,
     event.fast ? '1' : '0',
+    event.promptTier ?? '',
   ].join('\u0000')
 }
 
-/** Sum events into one row per model/route/source/project/fast combination. */
+/** Sum events into one row per model/route/source/project/fast/tier combination. */
 export function aggregateUsageEvents(
   events: readonly UsageEvent[],
 ): Omit<UsageDayRollup, 'sourceBytes'> {
@@ -57,7 +64,12 @@ export function aggregateUsageEvents(
   const sessions = new Set<string>()
   for (const event of events) {
     sessions.add(event.session)
-    const key = rowKey(event)
+    const promptTier = getBuiltInPromptTier(event.model, {
+      input_tokens: event.input,
+      cache_creation_input_tokens: event.cacheWrite,
+      cache_read_input_tokens: event.cacheRead,
+    })
+    const key = rowKey({ ...event, promptTier })
     let row = rows.get(key)
     if (!row) {
       row = {
@@ -77,6 +89,7 @@ export function aggregateUsageEvents(
       }
       if (event.local) row.local = true
       if (event.fast) row.fast = true
+      if (promptTier) row.promptTier = promptTier
       rows.set(key, row)
     }
     row.requests++
@@ -113,6 +126,9 @@ function isRollupRow(value: unknown): value is UsageRollupRow {
     typeof row.project === 'string' &&
     (row.local === undefined || row.local === true) &&
     (row.fast === undefined || row.fast === true) &&
+    (row.promptTier === undefined ||
+      row.promptTier === 'standard' ||
+      row.promptTier === 'long') &&
     ROW_COUNTERS.every(field => isCount(row[field]))
   )
 }

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js'
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import type { Task as McpTask } from '@modelcontextprotocol/sdk/types.js'
 import type { AppState } from '../../state/AppState.js'
@@ -11,6 +12,7 @@ import {
   fetchToolsForClient,
   getDiscoveryCacheKey,
   getServerCacheKey,
+  McpAuthError,
 } from './client.js'
 import {
   _resetMcpServerTasksForTest,
@@ -67,11 +69,11 @@ function reset(name = 'task-server') {
 }
 
 describe('MCP server tasks', () => {
-  const OPT_OUT = 'CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND'
+  const OPT_OUT = 'OPENCLAUDE_DISABLE_MCP_TASK_BACKGROUND'
   let restoreEnv: (() => void) | undefined
   beforeEach(() => {
     restoreEnv = snapshotEnv(
-      ['CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND', 'MCP_TOOL_TIMEOUT'],
+      ['OPENCLAUDE_DISABLE_MCP_TASK_BACKGROUND', 'MCP_TOOL_TIMEOUT'],
       { clear: true },
     )
   })
@@ -127,6 +129,65 @@ describe('MCP server tasks', () => {
     reset()
   })
 
+  test('foreground REPL calls use the plain path and never register server tasks', async () => {
+    reset()
+    const state = makeState()
+    const request = vi.fn(async (req: { method: string }) => {
+      if (req.method === 'tools/list') {
+        return { tools: [SLOW_TOOL_LIST] }
+      }
+      throw new Error('task-augmented request must not be sent')
+    })
+    const callTool = vi.fn(async () => ({
+      content: [{ type: 'text', text: 'plain result' }],
+    }))
+    const connection = makeConnection({ request, callTool })
+
+    const result = await callMCPToolWithUrlElicitationRetry({
+      client: connection,
+      clientConnection: connection,
+      tool: 'slow-tool',
+      args: {},
+      signal: new AbortController().signal,
+      setAppState: state.set,
+      allowServerTasks: false,
+    })
+
+    expect(callTool).toHaveBeenCalledTimes(1)
+    expect(result.content).toBeTruthy()
+    expect(Object.keys(state.get().tasks)).toHaveLength(0)
+    reset()
+  })
+
+  test.each([false, true])('rejects a task-required tool in a foreground REPL with task opt-out: %s', async optedOut => {
+    reset()
+    try {
+      if (optedOut) process.env[OPT_OUT] = '1'
+      const state = makeState()
+      const request = vi.fn(async (req: { method: string }) => {
+        expect(req.method).toBe('tools/list')
+        return {
+          tools: [{ ...SLOW_TOOL_LIST, execution: { taskSupport: 'required' } }],
+        }
+      })
+      const callTool = vi.fn(async () => ({ content: [] }))
+      const connection = makeConnection({ request, callTool })
+      await expect(callMCPToolWithUrlElicitationRetry({
+        client: connection,
+        clientConnection: connection,
+        tool: 'slow-tool',
+        args: {},
+        signal: new AbortController().signal,
+        setAppState: state.set,
+        allowServerTasks: false,
+      })).rejects.toThrow('requires a server task')
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(callTool).not.toHaveBeenCalled()
+    } finally {
+      reset()
+    }
+  })
+
   test('non-task tool still takes the plain tools/call path', async () => {
     reset()
     const state = makeState()
@@ -170,7 +231,7 @@ describe('MCP server tasks', () => {
     }))
     const connection = makeConnection({ request, callTool })
 
-    process.env.CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND = '1'
+    process.env.OPENCLAUDE_DISABLE_MCP_TASK_BACKGROUND = '1'
     try {
       await callMCPToolWithUrlElicitationRetry({
         client: connection,
@@ -411,7 +472,7 @@ describe('MCP server tasks', () => {
     }))
     const connection = makeConnection({ request, callTool })
 
-    process.env.CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND = '1'
+    process.env.OPENCLAUDE_DISABLE_MCP_TASK_BACKGROUND = '1'
     try {
       const result = await Promise.race([
         callMCPToolWithUrlElicitationRetry({
@@ -595,11 +656,36 @@ describe('MCP server tasks', () => {
     reset()
   })
 
-  test('a closed session found during dispatch-time discovery takes the session-expiry path', async () => {
+  test.each([
+    ['SDK UnauthorizedError', new UnauthorizedError('SDK authorization required')],
+    ['transport 401', Object.assign(new Error('HTTP authorization required'), { code: 401 })],
+  ] as const)('preserves a foreground discovery authentication failure: %s', async (_kind, error) => {
+    const state = makeState()
+    const request = vi.fn(async ({ method }: { method: string }) => {
+      expect(method).toBe('tools/list')
+      throw error
+    })
+    const callTool = vi.fn(async () => ({ content: [] }))
+    const connection = makeConnection({ request, callTool })
+
+    await expect(
+      callMCPToolWithUrlElicitationRetry({
+        client: connection,
+        clientConnection: connection,
+        tool: 'slow-tool',
+        args: {},
+        signal: new AbortController().signal,
+        setAppState: state.set,
+        allowServerTasks: false,
+      }),
+    ).rejects.toBeInstanceOf(McpAuthError)
+    expect(callTool).not.toHaveBeenCalled()
+  })
+
+  test.each([true, false])('recovers a closed discovery session with server tasks allowed: %s', async allowServerTasks => {
     reset()
     const state = makeState()
-    // Expired HTTP session: tools/list fails (so discovery returns []),
-    // then the closed SDK client rejects the dispatch with "Not connected".
+    // An expired HTTP session surfaces during tools/list.
     const request = vi.fn(async (_req: { method: string }) => {
       throw new Error('Not connected')
     })
@@ -632,6 +718,7 @@ describe('MCP server tasks', () => {
         args: {},
         signal: new AbortController().signal,
         setAppState: state.set,
+        allowServerTasks,
       }),
     ).rejects.toMatchObject({ name: 'McpSessionExpiredError' })
     // The closed connection was torn down, never re-dispatched on, and the
@@ -640,6 +727,7 @@ describe('MCP server tasks', () => {
     expect(
       request.mock.calls.filter(c => c[0].method === 'tools/call'),
     ).toHaveLength(0)
+    expect(callTool).toHaveBeenCalledTimes(allowServerTasks ? 1 : 0)
     expect(
       (connectToServer.cache as unknown as Map<string, unknown>).has(cacheKey),
     ).toBe(false)

@@ -1,3 +1,4 @@
+import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
 import { appendFile, mkdir, writeFile } from 'fs/promises'
@@ -5,7 +6,18 @@ import * as fsPromises from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
-import { setSessionPersistenceDisabled } from '../../bootstrap/state.js'
+import {
+  getAllowedSettingSources,
+  getFlagSettingsInline,
+  setAllowedSettingSources,
+  setFlagSettingsInline,
+  setSessionPersistenceDisabled,
+} from '../../bootstrap/state.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
+import {
+  acquireSharedMutationLock,
+  releaseSharedMutationLock,
+} from '../../test/sharedMutationLock.js'
 import * as settingsModule from '../../utils/settings/settings.js'
 import * as lockfile from '../../utils/lockfile.js'
 import * as ledger from './ledger.js'
@@ -19,6 +31,8 @@ import {
   startOfLocalDay,
   toLocalDateKey,
 } from './paths.js'
+import { calculateKnownUSDCost } from '../../utils/modelCost.js'
+import { estimateUsageRowCostUSD } from './pricing.js'
 import {
   aggregateUsageEvents,
   appendToPrunedUsageDay,
@@ -134,6 +148,247 @@ describe('aggregateUsageEvents', () => {
       makeUsageEvent({ input: 30, cacheRead: 60 }),
     ])
     expect(rows[0]).toMatchObject({ noCacheRequests: 1, noCacheInputTokens: 70 })
+  })
+
+  test('splits Haiku 5.5 requests by prompt-size tier so each tier prices accurately', () => {
+    const { rows } = aggregateUsageEvents([
+      makeUsageEvent({
+        model: 'claude-haiku-5-5',
+        input: 60_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }),
+      makeUsageEvent({
+        model: 'claude-haiku-5-5',
+        input: 60_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }),
+    ])
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      requests: 2,
+      input: 120_000,
+      promptTier: 'standard',
+    })
+    expect(estimateUsageRowCostUSD(rows[0]!)).toBeCloseTo(0.012)
+
+    const long = aggregateUsageEvents([
+      makeUsageEvent({
+        model: 'claude-haiku-5-5',
+        input: 200_000,
+        output: 1_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }),
+      makeUsageEvent({
+        model: 'claude-haiku-5-5',
+        input: 200_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }),
+    ])
+    expect(long.rows).toHaveLength(1)
+    expect(long.rows[0]).toMatchObject({
+      requests: 2,
+      input: 400_000,
+      output: 1_000,
+      promptTier: 'long',
+    })
+    expect(estimateUsageRowCostUSD(long.rows[0]!)).toBeCloseTo(0.2025)
+
+    const mixed = aggregateUsageEvents([
+      makeUsageEvent({
+        model: 'claude-haiku-5-5',
+        input: 60_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }),
+      makeUsageEvent({
+        model: 'claude-haiku-5-5',
+        input: 200_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }),
+    ])
+    expect(mixed.rows).toHaveLength(2)
+    const totalMixedCost = mixed.rows.reduce(
+      (sum, row) => sum + (estimateUsageRowCostUSD(row) ?? 0),
+      0,
+    )
+    expect(totalMixedCost).toBeCloseTo(0.106)
+  })
+
+  test('returns null for legacy multi-request Haiku 5.5 rows whose tiers cannot be recovered', () => {
+    const legacyBase = {
+      model: 'claude-haiku-5-5',
+      route: 'anthropic',
+      source: 'repl_main_thread',
+      project: '/work/app',
+      unreported: 0,
+      noCacheRequests: 0,
+      noCacheInputTokens: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      webSearch: 0,
+    }
+    // Two 200K requests without promptTier cannot be recovered as standard vs long.
+    expect(
+      estimateUsageRowCostUSD({ ...legacyBase, requests: 2, input: 400_000 }),
+    ).toBeNull()
+    // Summed tokens <= 100K guarantees every request was in the standard tier.
+    expect(
+      estimateUsageRowCostUSD({ ...legacyBase, requests: 2, input: 80_000 }),
+    ).toBeCloseTo(0.008)
+    // A single request's exact size is known even without promptTier.
+    expect(
+      estimateUsageRowCostUSD({ ...legacyBase, requests: 1, input: 200_000 }),
+    ).toBeCloseTo(0.1)
+  })
+
+  test('prices a recorded fast request when this session cannot use fast mode', () => {
+    const previous = process.env.OPENCLAUDE_DISABLE_FAST_MODE
+    process.env.OPENCLAUDE_DISABLE_FAST_MODE = '1'
+    try {
+      const live = calculateKnownUSDCost('claude-opus-5-5', {
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        speed: 'fast',
+      } as Usage)
+      expect(live).toBeCloseTo(4)
+      const { rows } = aggregateUsageEvents([
+        makeUsageEvent({
+          model: 'claude-opus-5-5',
+          fast: true,
+          input: 1_000_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+        }),
+      ])
+      expect(estimateUsageRowCostUSD(rows[0]!)).toBeCloseTo(8)
+      expect(estimateUsageRowCostUSD({
+        model: 'claude-fable-5-2',
+        route: 'anthropic',
+        source: 'repl_main_thread',
+        project: '/work/app',
+        requests: 1,
+        unreported: 0,
+        noCacheRequests: 0,
+        noCacheInputTokens: 0,
+        input: 100_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        webSearch: 0,
+        fast: true,
+      })).toBeCloseTo(1.6)
+    } finally {
+      if (previous === undefined) delete process.env.OPENCLAUDE_DISABLE_FAST_MODE
+      else process.env.OPENCLAUDE_DISABLE_FAST_MODE = previous
+    }
+  })
+
+  test('modelPricing overrides apply at display time without poisoning persisted rollups', async () => {
+    await acquireSharedMutationLock('services/usage/rollups.test.ts')
+    const previousSources = getAllowedSettingSources()
+    const previousInline = getFlagSettingsInline()
+    const yesterday = '2026-11-08'
+    const today = '2026-11-09'
+    const zeroPrice = {
+      inputTokens: 0,
+      outputTokens: 0,
+      promptCacheReadTokens: 0,
+      promptCacheWriteTokens: 0,
+      webSearchRequests: 0,
+    }
+    setAllowedSettingSources(['flagSettings'])
+    setFlagSettingsInline({
+      modelPricing: {
+        'claude-opus-5-5': zeroPrice,
+        'claude-haiku-5-5': zeroPrice,
+      },
+    })
+    resetSettingsCache()
+    try {
+      await writeDay(yesterday, [
+        makeUsageEvent({
+          ts: at(yesterday),
+          model: 'claude-opus-5-5',
+          input: 1_000_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+        }),
+        makeUsageEvent({
+          ts: at(yesterday),
+          model: 'claude-haiku-5-5',
+          input: 60_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+        }),
+        makeUsageEvent({
+          ts: at(yesterday),
+          model: 'claude-haiku-5-5',
+          input: 60_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+        }),
+        makeUsageEvent({
+          ts: at(yesterday),
+          model: 'claude-haiku-5-5',
+          input: 200_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+        }),
+      ])
+      const whileOverridden = await getUsageDayRollups([yesterday], {
+        today,
+        usageDir,
+      })
+      const overriddenRows = whileOverridden.get(yesterday)!.rows
+      for (const row of overriddenRows) {
+        expect(estimateUsageRowCostUSD(row)).toBe(0)
+      }
+
+      // Remove the event file and clear the override; the persisted rollup
+      // must recover built-in prices and Haiku tier boundaries on read.
+      rmSync(getUsageEventsFile(yesterday, usageDir))
+      setFlagSettingsInline(null)
+      resetSettingsCache()
+
+      const afterRemoval = await getUsageDayRollups([yesterday], {
+        today,
+        usageDir,
+      })
+      const rows = afterRemoval.get(yesterday)!.rows
+      const opusRow = rows.find(row => row.model === 'claude-opus-5-5')
+      const haikuStd = rows.find(
+        row => row.model === 'claude-haiku-5-5' && row.promptTier === 'standard',
+      )
+      const haikuLong = rows.find(
+        row => row.model === 'claude-haiku-5-5' && row.promptTier === 'long',
+      )
+      expect(estimateUsageRowCostUSD(opusRow!)).toBeCloseTo(4)
+      expect(estimateUsageRowCostUSD(haikuStd!)).toBeCloseTo(0.012)
+      expect(estimateUsageRowCostUSD(haikuLong!)).toBeCloseTo(0.1)
+    } finally {
+      setAllowedSettingSources(previousSources)
+      setFlagSettingsInline(previousInline)
+      resetSettingsCache()
+      releaseSharedMutationLock()
+    }
   })
 })
 
@@ -316,6 +571,7 @@ describe('getUsageDayRollups', () => {
     ['holding a row that is not an object', rollupWithDay({ rows: [null] })],
     ['holding a non-numeric counter', rollupWithDay({ rows: [{ ...savedRow, input: '100' }] })],
     ['holding a negative counter', rollupWithDay({ rows: [{ ...savedRow, output: -1 }] })],
+    ['holding an invalid promptTier', rollupWithDay({ rows: [{ ...savedRow, promptTier: 'unknown' }] })],
     ['holding duplicate rows', rollupWithDay({ rows: [savedRow, savedRow] })],
     ['holding a session that is not a string', rollupWithDay({ sessions: [42] })],
     ['holding an invalid sourceBytes', rollupWithDay({ sourceBytes: -1 })],
@@ -365,6 +621,8 @@ describe('getUsageDayRollups', () => {
       makeUsageEvent({ ts: at(yesterday), fast: true }),
       makeUsageEvent({ ts: at(yesterday), noCache: true }),
       makeUsageEvent({ ts: at(yesterday), unreported: true, input: 0, output: 0 }),
+      makeUsageEvent({ ts: at(yesterday), model: 'claude-haiku-5-5', input: 60_000 }),
+      makeUsageEvent({ ts: at(yesterday), model: 'claude-haiku-5-5', input: 200_000 }),
     ])
     const built = await getUsageDayRollups([yesterday], { today, usageDir })
     rmSync(getUsageEventsFile(yesterday, usageDir))
@@ -570,6 +828,90 @@ describe('appendToPrunedUsageDay', () => {
       contents,
     )
   })
+
+  test('keeps Haiku 5.5 prompt tiers separate when delayed usage joins a pruned day', async () => {
+    const old = '2026-11-01'
+    const standardRow = {
+      ...savedRow,
+      model: 'claude-haiku-5-5',
+      input: 60_000,
+      output: 0,
+      promptTier: 'standard' as const,
+    }
+    await mkdir(getUsageRollupsDir(usageDir), { recursive: true })
+    await writeFile(
+      getUsageRollupFile('2026-11', usageDir),
+      rollupWithDay({ rows: [standardRow] }),
+    )
+
+    expect(
+      await appendToPrunedUsageDay(old, [
+        makeUsageEvent({
+          ts: at(old),
+          model: 'claude-haiku-5-5',
+          input: 60_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+        }),
+        makeUsageEvent({
+          ts: at(old),
+          model: 'claude-haiku-5-5',
+          input: 200_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+        }),
+      ], usageDir),
+    ).toBe(true)
+
+    const saved = JSON.parse(readFileSync(getUsageRollupFile('2026-11', usageDir), 'utf8'))
+    const rows = saved.days[old].rows
+    expect(rows).toHaveLength(2)
+    const std = rows.find((r: { promptTier?: string }) => r.promptTier === 'standard')
+    const long = rows.find((r: { promptTier?: string }) => r.promptTier === 'long')
+    expect(std).toMatchObject({ requests: 2, input: 120_000, promptTier: 'standard' })
+    expect(long).toMatchObject({ requests: 1, input: 200_000, promptTier: 'long' })
+    expect(estimateUsageRowCostUSD(std)).toBeCloseTo(0.012)
+    expect(estimateUsageRowCostUSD(long)).toBeCloseTo(0.1)
+  })
+
+  test('does not merge a tiered delayed event into a legacy untiered Haiku 5.5 row', async () => {
+    const old = '2026-11-01'
+    const legacy = {
+      ...savedRow,
+      model: 'claude-haiku-5-5',
+      requests: 2,
+      input: 400_000,
+      output: 0,
+    }
+    await mkdir(getUsageRollupsDir(usageDir), { recursive: true })
+    await writeFile(
+      getUsageRollupFile('2026-11', usageDir),
+      rollupWithDay({ rows: [legacy] }),
+    )
+
+    expect(
+      await appendToPrunedUsageDay(old, [
+        makeUsageEvent({
+          ts: at(old),
+          model: 'claude-haiku-5-5',
+          input: 60_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+        }),
+      ], usageDir),
+    ).toBe(true)
+
+    const saved = JSON.parse(readFileSync(getUsageRollupFile('2026-11', usageDir), 'utf8'))
+    const rows = saved.days[old].rows
+    expect(rows).toHaveLength(2)
+    const legacyRow = rows.find((r: { promptTier?: string }) => r.promptTier === undefined)
+    const stdRow = rows.find((r: { promptTier?: string }) => r.promptTier === 'standard')
+    expect(estimateUsageRowCostUSD(legacyRow)).toBeNull()
+    expect(estimateUsageRowCostUSD(stdRow)).toBeCloseTo(0.006)
+  })
 })
 
 describe('session persistence opt-outs', () => {
@@ -585,9 +927,9 @@ describe('session persistence opt-outs', () => {
       setSessionPersistenceDisabled(true)
       return () => setSessionPersistenceDisabled(false)
     }],
-    ['CLAUDE_CODE_SKIP_PROMPT_HISTORY', () => {
-      process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY = '1'
-      return () => delete process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY
+    ['OPENCLAUDE_SKIP_PROMPT_HISTORY', () => {
+      process.env.OPENCLAUDE_SKIP_PROMPT_HISTORY = '1'
+      return () => delete process.env.OPENCLAUDE_SKIP_PROMPT_HISTORY
     }],
   ]
 

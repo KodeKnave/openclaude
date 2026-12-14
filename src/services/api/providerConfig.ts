@@ -26,6 +26,7 @@ import {
 import { getCatalogEntriesForRoute } from '../../integrations/registry.js'
 import {
   getRouteDefaultBaseUrl,
+  isChatGPTPlanRoute,
   getRouteDefaultModel,
   isApismartBaseUrl,
   isClinePassBaseUrl,
@@ -41,6 +42,7 @@ import {
   openAIShimSupportsApiFormatForModel,
   resolveOpenAIShimRuntimeContext,
 } from '../../integrations/runtimeMetadata.js'
+import { isClaude5ModelId } from '../../utils/model/modelIdMatch.js'
 
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
 export const DEFAULT_CODEX_BASE_URL = 'https://chatgpt.com/backend-api/codex'
@@ -176,7 +178,7 @@ const KIMI_K3_REASONING_ALIASES: Record<ReasoningEffort, ReasoningEffort> = {
   max: 'max',
 }
 
-export type ProviderTransport = 'chat_completions' | 'responses' | 'responses_compat' | 'codex_responses'
+export type ProviderTransport = 'chatgpt_plan' | 'chat_completions' | 'responses' | 'responses_compat' | 'codex_responses'
 export type OpenAICompatibleApiFormat = 'chat_completions' | 'responses' | 'responses_compat'
 
 export type ResolvedProviderRequest = {
@@ -970,12 +972,28 @@ export function resolveProviderRequest(options?: {
   reasoningEffortOverride?: ReasoningEffort
   apiFormat?: OpenAICompatibleApiFormat | string
   processEnv?: NodeJS.ProcessEnv
+  preferBaseUrlRoute?: boolean
 }): ResolvedProviderRequest {
   const processEnv = options?.processEnv ?? process.env
-  const isGithubMode = isEnvTruthy(processEnv.CLAUDE_CODE_USE_GITHUB)
-  const isMistralMode = isEnvTruthy(processEnv.CLAUDE_CODE_USE_MISTRAL)
-  const isGeminiVertexMode = isEnvTruthy(processEnv.CLAUDE_CODE_USE_GEMINI_VERTEX)
-  const isGeminiMode = isGeminiVertexMode || isEnvTruthy(processEnv.CLAUDE_CODE_USE_GEMINI)
+  if (!options?.preferBaseUrlRoute && isChatGPTPlanRoute(processEnv)) {
+    const model = options?.model?.trim() || processEnv.OPENAI_MODEL?.trim() ||
+      getRouteDefaultModel('chatgpt-plan')!
+    // Plan catalog slugs are literal IDs, independent of Codex aliases.
+    const { baseModel, query } = parseModelIdentity(model)
+    const effort = options?.reasoningEffortOverride ??
+      parseReasoningEffort(new URLSearchParams(query).get('reasoning') ?? undefined)
+    return {
+      transport: 'chatgpt_plan',
+      requestedModel: model,
+      resolvedModel: baseModel,
+      baseUrl: DEFAULT_OPENAI_BASE_URL,
+      reasoning: effort ? { effort } : undefined,
+    }
+  }
+  const isGithubMode = isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB)
+  const isMistralMode = isEnvTruthy(processEnv.OPENCLAUDE_USE_MISTRAL)
+  const isGeminiVertexMode = isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI_VERTEX)
+  const isGeminiMode = isGeminiVertexMode || isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI)
   const geminiVertexModel = getGeminiVertexModel(processEnv)
   const isClinePassMode = Boolean(processEnv.CLINE_API_KEY?.trim())
   const isApismartMode = hasUsableOpenAICredential(processEnv.APISMART_API_KEY)
@@ -1246,13 +1264,30 @@ export function resolveProviderRequest(options?: {
       : requestedReasoning
   const supportsMaxReasoning =
     catalogReasoningLevels?.includes('max') === true
+  // Claude 5 accepts `max` and `xhigh` as different levels on the Anthropic
+  // Messages path. Chat-completions routes keep the catalog filter, which
+  // drops a bare `max` unless the route lists it. Match override dispatch's
+  // `preferBaseUrlRoute` selection so an explicit Messages override keeps
+  // `max` even when the inherited environment selects another provider route.
+  const endpointRuntimeContext =
+    (options?.preferBaseUrlRoute ?? explicitBaseUrl !== undefined)
+      ? explicitBaseUrlRuntimeContext
+      : runtimeShimContext
+  const usesAnthropicMessages =
+    endpointRuntimeContext?.openaiShimConfig.endpointPath === '/messages'
+  const claude5Max =
+    usesAnthropicMessages &&
+    normalizedReasoning?.effort === 'max' &&
+    isClaude5ModelId(resolvedModel)
   const reasoning =
-    (normalizedReasoning?.effort === 'max' && !supportsMaxReasoning) ||
-      (catalogReasoningLevels !== undefined &&
-        normalizedReasoning?.effort !== undefined &&
-        !catalogReasoningLevels.includes(normalizedReasoning.effort))
-      ? undefined
-      : normalizedReasoning
+    claude5Max
+      ? normalizedReasoning
+      : (normalizedReasoning?.effort === 'max' && !supportsMaxReasoning) ||
+          (catalogReasoningLevels !== undefined &&
+            normalizedReasoning?.effort !== undefined &&
+            !catalogReasoningLevels.includes(normalizedReasoning.effort))
+        ? undefined
+        : normalizedReasoning
 
   return {
     transport,
@@ -1278,10 +1313,10 @@ export function resolveProviderRequest(options?: {
 }
 
 export function getAdditionalModelOptionsCacheScope(): string | null {
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_USE_OPENAI)) {
+  if (!isEnvTruthy(process.env.OPENCLAUDE_USE_OPENAI)) {
     const anotherProviderSelected = PROVIDER_SELECTION_FLAGS.some(
       flag =>
-        flag !== 'CLAUDE_CODE_USE_OPENAI' && isEnvTruthy(process.env[flag]),
+        flag !== 'OPENCLAUDE_USE_OPENAI' && isEnvTruthy(process.env[flag]),
     )
     if (!anotherProviderSelected) {
       return 'firstParty'

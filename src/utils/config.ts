@@ -194,14 +194,32 @@ export const MAX_MESSAGES_COMPACTION_THRESHOLDS = [
   '500',
   '1000',
 ] as const
+// Presets offered by /config. A hand-edited safe integer string of at least
+// the smallest preset (e.g. '350') is also a valid persisted threshold. Lower
+// values are rejected: compaction keeps a boundary, a summary and recent
+// turns, so a tiny limit would block every request after compaction succeeds.
+const MIN_CUSTOM_MAX_MESSAGES_COMPACTION_THRESHOLD = 100
 export type MaxMessagesCompactionThreshold =
-  (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number]
+  | (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number]
+  | `${number}`
 
 export function isValidMaxMessagesCompactionThreshold(
   value: unknown,
 ): value is MaxMessagesCompactionThreshold {
-  return MAX_MESSAGES_COMPACTION_THRESHOLDS.includes(
-    value as MaxMessagesCompactionThreshold,
+  if (typeof value !== 'string') {
+    return false
+  }
+  if (
+    MAX_MESSAGES_COMPACTION_THRESHOLDS.includes(
+      value as (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number],
+    )
+  ) {
+    return true
+  }
+  return (
+    /^[1-9]\d*$/.test(value) &&
+    Number.isSafeInteger(Number(value)) &&
+    Number(value) >= MIN_CUSTOM_MAX_MESSAGES_COMPACTION_THRESHOLD
   )
 }
 
@@ -282,6 +300,7 @@ export type GlobalConfig = {
   }
   primaryApiKey?: string // Primary API key for the user when no environment variable is set, set via oauth (TODO: rename)
   hasAcknowledgedCostThreshold?: boolean
+  hasAcknowledgedCodeMode?: boolean
   hasSeenUndercoverAutoNotice?: boolean // internal-only: whether the one-time auto-undercover explainer has been shown
   hasSeenUltraplanTerms?: boolean // internal-only: whether the one-time CCR terms notice has been shown in the ultraplan launch dialog
   hasResetAutoModeOptInForDefaultOffer?: boolean // internal-only: one-shot migration guard, re-prompts churned auto-mode users
@@ -556,7 +575,7 @@ export type GlobalConfig = {
   // Fullscreen in-app text selection behavior
   copyOnSelect?: boolean // Auto-copy to clipboard on mouse-up (undefined → true; lets cmd+c "work" via no-op)
 
-  // Flicker-free fullscreen mode (equivalent to CLAUDE_CODE_NO_FLICKER=1 env var).
+  // Flicker-free fullscreen mode (equivalent to OPENCLAUDE_NO_FLICKER=1 env var).
   // When true, enables alt-screen + virtualized scroll for all users.
   // Env var still takes precedence: =0 always off, =1 always on.
   flickerFreeMode?: boolean
@@ -566,7 +585,7 @@ export type GlobalConfig = {
   focusView?: boolean
 
   // Mouse wheel scroll speed multiplier (rows per wheel event, baseline 1).
-  // Set via /scroll-speed. CLAUDE_CODE_SCROLL_SPEED env var takes precedence.
+  // Set via /scroll-speed. OPENCLAUDE_SCROLL_SPEED env var takes precedence.
   scrollSpeed?: number
 
   // GitHub repo path mapping for teleport directory switching
@@ -707,10 +726,19 @@ export type GlobalConfig = {
   logoColor?: string
 
   // Message-count-based compaction threshold. Set via /config.
-  // 'off' = disabled. Otherwise, one of '100', '200', '500', '1000'.
+  // 'off' = disabled. Otherwise, a preset ('100', '200', '500', '1000') or a
+  // hand-edited safe integer string of at least 100, bounded by the
+  // active-message hard cap when that cap is enabled.
   // When enabled, triggers forced compaction if the message count exceeds the
   // chosen threshold, regardless of token usage.
   maxMessagesCompactionThreshold?: MaxMessagesCompactionThreshold
+
+  // Token-percent auto-compaction trigger. Set via /config. An integer from
+  // 1 through 99: auto-compact at that percentage of effective context, or at
+  // the normal threshold if that is earlier. Takes precedence over
+  // OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE; unset (or invalid) defers to that
+  // environment variable and then to the normal threshold.
+  autoCompactTokenPercent?: number
 
   // Use a different (e.g. cheaper/faster) model for compaction.
   // Defaults to mainLoopModel when unset.
@@ -836,6 +864,7 @@ export const GLOBAL_CONFIG_KEYS = [
   'knowledgeGraphEnabled',
   'logoColor',
   'maxMessagesCompactionThreshold',
+  'autoCompactTokenPercent',
   'compactModel',
   'disabledMcpServers',
 ] as const
@@ -935,6 +964,12 @@ export function isPathTrusted(dir: string): boolean {
   }
 }
 
+/** Persisted trust for a selected workspace, including its canonical Git project. */
+export function isWorkspaceTrusted(directory: string): boolean {
+  return getCurrentProjectConfig(directory).hasTrustDialogAccepted === true ||
+    isPathTrusted(directory)
+}
+
 // We have to put this test code here because Jest doesn't support mocking ES modules :O
 // Use function accessors backed by `var` so cyclic test-only module graphs
 // never trip TDZ while config.ts is still evaluating.
@@ -984,6 +1019,17 @@ function wouldLoseAuthState(fresh: {
     cached.hasCompletedOnboarding === true &&
     fresh.hasCompletedOnboarding !== true
   return lostOauth || lostOnboarding
+}
+
+export function hasAcknowledgedCodeMode(): boolean {
+  return getGlobalConfig().hasAcknowledgedCodeMode === true
+}
+
+export function markCodeModeAcknowledged(): void {
+  saveGlobalConfig(current => ({
+    ...current,
+    hasAcknowledgedCodeMode: true,
+  }))
 }
 
 export function saveGlobalConfig(
@@ -2016,27 +2062,19 @@ function getConfig<A>(
   }
 }
 
-// Memoized function to get the project path for config lookup
-export const getProjectPathForConfig = memoize((): string => {
-  const originalCwd = getOriginalCwd()
-  const gitRoot = findCanonicalGitRoot(originalCwd)
+function projectConfigKey(cwd: string): string {
+  return normalizePathForConfigKey(findCanonicalGitRoot(cwd) ?? resolve(cwd))
+}
 
-  if (gitRoot) {
-    // Normalize for consistent JSON keys (forward slashes on all platforms)
-    // This ensures paths like C:\Users\... and C:/Users/... map to the same key
-    return normalizePathForConfigKey(gitRoot)
-  }
+// The CLI keeps the same project identity even when its working directory changes.
+export const getProjectPathForConfig = memoize(() => projectConfigKey(getOriginalCwd()))
 
-  // Not in a git repo
-  return normalizePathForConfigKey(resolve(originalCwd))
-})
-
-export function getCurrentProjectConfig(): ProjectConfig {
-  if (process.env.NODE_ENV === 'test') {
+export function getCurrentProjectConfig(cwd?: string): ProjectConfig {
+  if (process.env.NODE_ENV === 'test' && cwd === undefined) {
     return getTestProjectConfigForTesting()
   }
 
-  const absolutePath = getProjectPathForConfig()
+  const absolutePath = cwd === undefined ? getProjectPathForConfig() : projectConfigKey(cwd)
   const config = getGlobalConfig()
 
   if (!config.projects) {

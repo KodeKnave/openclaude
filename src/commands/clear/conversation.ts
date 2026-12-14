@@ -33,6 +33,7 @@ import {
 } from '../../utils/hooks.js'
 import { logError } from '../../utils/log.js'
 import { clearAllPlanSlugs } from '../../utils/plans.js'
+import { resetReplModeToSessionEligibility } from '../../tools/REPLTool/constants.js'
 import { setCwd } from '../../utils/Shell.js'
 import { processSessionStartHooks } from '../../utils/sessionStart.js'
 import {
@@ -40,6 +41,7 @@ import {
   getAgentTranscriptPath,
   recordGoalState,
   resetSessionFilePointer,
+  saveCodeModeState,
   saveWorktreeState,
 } from '../../utils/sessionStorage.js'
 import {
@@ -66,7 +68,7 @@ export async function clearConversation({
   setConversationId?: (id: UUID) => void
 }): Promise<void> {
   // Execute SessionEnd hooks before clearing (bounded by
-  // CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS, default 1.5s)
+  // OPENCLAUDE_SESSIONEND_HOOKS_TIMEOUT_MS, default 1.5s)
   const sessionEndTimeoutMs = getSessionEndHookTimeoutMs()
   const { signal, cleanup } = createCombinedAbortSignal(undefined, {
     timeoutMs: sessionEndTimeoutMs,
@@ -214,10 +216,11 @@ export async function clearConversation({
   // Set the old session as parent for analytics lineage tracking
   regenerateSessionId({ setCurrentAsParent: true })
   // Update the environment variable so subprocesses use the new session ID
-  if (process.env.USER_TYPE === 'ant' && process.env.CLAUDE_CODE_SESSION_ID) {
-    process.env.CLAUDE_CODE_SESSION_ID = getSessionId()
+  if (process.env.USER_TYPE === 'ant' && process.env.OPENCLAUDE_SESSION_ID) {
+    process.env.OPENCLAUDE_SESSION_ID = getSessionId()
   }
   await resetSessionFilePointer()
+  saveCodeModeState(resetReplModeToSessionEligibility())
 
   // Preserved local_agent tasks had their TaskOutput symlink baked against the
   // old session ID at spawn time, but post-clear transcript writes land under

@@ -32,6 +32,7 @@
  * - Error collection and reporting
  */
 
+import { createHash } from 'crypto'
 import {
   copyFile,
   readdir,
@@ -82,7 +83,7 @@ import {
   resetSettingsCache,
   setPluginSettingsBase,
 } from '../settings/settingsCache.js'
-import type { HooksSettings } from '../settings/types.js'
+import type { HooksSettings, SettingsJson } from '../settings/types.js'
 import { SettingsSchema } from '../settings/types.js'
 import { jsonParse, jsonStringify } from '../slowOperations.js'
 import { getAddDirEnabledPlugins } from './addDirPluginSettings.js'
@@ -676,7 +677,7 @@ async function installFromGitHub(
     )
   }
   // Use HTTPS for CCR (no SSH keys), SSH for normal CLI
-  const gitUrl = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+  const gitUrl = isEnvTruthy(process.env.OPENCLAUDE_REMOTE)
     ? `https://github.com/${repo}.git`
     : `git@github.com:${repo}.git`
   return installFromGit(gitUrl, targetPath, ref, sha)
@@ -685,12 +686,12 @@ async function installFromGitHub(
 /**
  * Resolve a git-subdir `url` field to a clonable git URL.
  * Accepts GitHub owner/repo shorthand (converted to ssh or https depending on
- * CLAUDE_CODE_REMOTE) or any URL that passes validateGitUrl (https, http,
+ * OPENCLAUDE_REMOTE) or any URL that passes validateGitUrl (https, http,
  * file, git@ ssh).
  */
 function resolveGitSubdirUrl(url: string): string {
   if (/^[a-zA-Z0-9-_.]+\/[a-zA-Z0-9-_.]+$/.test(url)) {
-    return isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+    return isEnvTruthy(process.env.OPENCLAUDE_REMOTE)
       ? `https://github.com/${url}.git`
       : `git@github.com:${url}.git`
   }
@@ -2132,16 +2133,18 @@ export function mergeHooksSettings(
  */
 async function loadPluginsFromMarketplaces({
   cacheOnly,
+  workspace,
 }: {
   cacheOnly: boolean
+  workspace?: { directory: string; settings: SettingsJson }
 }): Promise<{
   plugins: LoadedPlugin[]
   errors: PluginError[]
 }> {
-  const settings = getSettings_DEPRECATED()
+  const settings = workspace?.settings ?? getSettings_DEPRECATED()
   // Merge --add-dir plugins at lowest priority; standard settings win on conflict
   const enabledPlugins = {
-    ...getAddDirEnabledPlugins(),
+    ...(workspace === undefined && getAddDirEnabledPlugins()),
     ...(settings.enabledPlugins || {}),
   }
   const plugins: LoadedPlugin[] = []
@@ -2293,7 +2296,13 @@ async function loadPluginsFromMarketplaces({
       // installed_plugins.json records what's actually cached on disk
       // (version for the full loader's first-pass probe, installPath for
       // the cache-only loader's direct read).
-      const installEntry = installedPluginsData.plugins[pluginId]?.[0]
+      const installations = installedPluginsData.plugins[pluginId]
+      const installEntry = workspace === undefined
+        ? installations?.[0]
+        : installations?.find(entry => entry.scope === 'managed') ??
+          installations?.find(entry => entry.scope === 'local' && entry.projectPath === workspace.directory) ??
+          installations?.find(entry => entry.scope === 'project' && entry.projectPath === workspace.directory) ??
+          installations?.find(entry => entry.scope === 'user')
       return cacheOnly
         ? loadPluginFromMarketplaceEntryCacheOnly(
             result.entry,
@@ -2302,6 +2311,7 @@ async function loadPluginsFromMarketplaces({
             enabledValue === true,
             errors,
             installEntry?.installPath,
+            workspace?.directory,
           )
         : loadPluginFromMarketplaceEntry(
             result.entry,
@@ -2347,6 +2357,7 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
   enabled: boolean,
   errorsOut: PluginError[],
   installPath: string | undefined,
+  workspaceDirectory?: string,
 ): Promise<LoadedPlugin | null> {
   let pluginPath: string
 
@@ -2387,8 +2398,11 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
   // Zip cache extraction — must still happen in cacheOnly mode (invariant 4)
   if (isPluginZipCacheEnabled() && pluginPath.endsWith('.zip')) {
     const sessionDir = await getSessionPluginCachePath()
+    const workspaceCache = workspaceDirectory === undefined
+      ? sessionDir
+      : join(sessionDir, createHash('sha256').update(workspaceDirectory).digest('hex'))
     const extractDir = join(
-      sessionDir,
+      workspaceCache,
       pluginId.replace(/[^a-zA-Z0-9@\-_]/g, '-'),
     )
     try {
@@ -3496,7 +3510,7 @@ export const loadAllPlugins = memoize(async (): Promise<PluginLoadResult> => {
  * plugins. Use loadAllPlugins() in explicit refresh paths (/plugins,
  * refresh.ts, headlessPluginInstall) where fresh source is the intent.
  *
- * CLAUDE_CODE_SYNC_PLUGIN_INSTALL=1 delegates to the full loader — that
+ * OPENCLAUDE_SYNC_PLUGIN_INSTALL=1 delegates to the full loader — that
  * mode explicitly opts into blocking install before first query, and
  * main.tsx's getClaudeCodeMcpConfigs()/getInitialSettings().agent run
  * BEFORE runHeadless() can warm this cache. First-run CCR/headless has
@@ -3512,7 +3526,7 @@ export const loadAllPlugins = memoize(async (): Promise<PluginLoadResult> => {
  */
 export const loadAllPluginsCacheOnly = memoize(
   async (): Promise<PluginLoadResult> => {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_SYNC_PLUGIN_INSTALL)) {
+    if (isEnvTruthy(process.env.OPENCLAUDE_SYNC_PLUGIN_INSTALL)) {
       return loadAllPlugins()
     }
     return assemblePluginLoadResult(() =>
@@ -3520,6 +3534,18 @@ export const loadAllPluginsCacheOnly = memoize(
     )
   },
 )
+
+/** Load plugin MCP providers for an explicitly selected workspace. The host
+ * caches its inventory, so this does not use the launch-session memo. */
+export function loadWorkspacePluginsCacheOnly(workspace: {
+  directory: string
+  settings: SettingsJson
+}): Promise<PluginLoadResult> {
+  return assemblePluginLoadResult(
+    () => loadPluginsFromMarketplaces({ cacheOnly: true, workspace }),
+    workspace.settings,
+  )
+}
 
 /**
  * Shared body of loadAllPlugins and loadAllPluginsCacheOnly.
@@ -3533,6 +3559,7 @@ async function assemblePluginLoadResult(
     plugins: LoadedPlugin[]
     errors: PluginError[]
   }>,
+  workspaceSettings?: SettingsJson,
 ): Promise<PluginLoadResult> {
   // Load marketplace plugins and session-only plugins in parallel.
   // getInlinePlugins() is a synchronous state read with no dependency on
@@ -3545,7 +3572,7 @@ async function assemblePluginLoadResult(
       : Promise.resolve({ plugins: [], errors: [] }),
   ])
   // 3. Load built-in plugins that ship with the CLI
-  const builtinResult = getBuiltinPlugins()
+  const builtinResult = getBuiltinPlugins(workspaceSettings)
 
   // Session plugins (--plugin-dir) override installed ones by name,
   // UNLESS the installed plugin is locked by managed settings
@@ -3577,7 +3604,7 @@ async function assemblePluginLoadResult(
   )
 
   // 3. Cache plugin settings for synchronous access by the settings cascade
-  cachePluginSettings(enabledPlugins)
+  if (workspaceSettings === undefined) cachePluginSettings(enabledPlugins)
 
   return {
     enabled: enabledPlugins,

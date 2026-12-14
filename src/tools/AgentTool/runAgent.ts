@@ -2,8 +2,12 @@ import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
 import { randomUUID } from 'crypto'
 import uniqBy from 'lodash-es/uniqBy.js'
+import { isEnvTruthy } from '../../utils/envUtils.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { getProjectRoot } from '../../bootstrap/state.js'
+import { REPL_TOOL_NAME } from '../REPLTool/constants.js'
+import { getReplPrimitiveTools } from '../REPLTool/primitiveTools.js'
+import { buildReplToolInventory, getDefaultReplPrimitiveNames, resolveReplPrimitiveNames } from '../REPLTool/toolWrappers.js'
 import { getCommand, getSkillToolCommands, hasCommand } from '../../commands.js'
 import {
   DEFAULT_AGENT_PROMPT,
@@ -252,6 +256,49 @@ function isRecordableMessage(
   )
 }
 
+export function getForkedCommandToolPool(
+  agentDefinition: AgentDefinition,
+  context: ToolUseContext,
+): {
+  availableTools: Tools
+  availableReplPrimitiveToolNames?: readonly string[]
+  refreshAvailableTools?: ToolUseContext['options']['refreshTools']
+} {
+  const { tools, refreshTools, replPrimitiveToolNames, agentDefinitions, mcpInventory } = context.options
+  const repl = tools.find(tool => tool.name === REPL_TOOL_NAME)
+  if (!repl) {
+    // The live headless host already refreshes the parent's filtered pool.
+    // runAgent applies the forked command's agent restrictions to that pool.
+    return {
+      availableTools: tools,
+      ...(mcpInventory && refreshTools && { refreshAvailableTools: refreshTools }),
+    }
+  }
+  const primitiveGrant =
+    replPrimitiveToolNames ?? getDefaultReplPrimitiveNames(tools, agentDefinitions.activeAgents)
+  if (resolveAgentTools(agentDefinition, [repl]).resolvedTools.length === 0) {
+    // Nested agents have no root refresh callback. Recover their hidden
+    // primitives from their own inventory and keep live refreshes within
+    // that same parent grant.
+    const directTools = refreshTools?.({ forceDirectToolInventory: true }).tools ??
+      uniqBy([...tools, ...buildReplToolInventory({
+        sessionTools: tools,
+        permissionContext: context.getAppState().toolPermissionContext,
+        allowedPrimitiveNames: primitiveGrant,
+      })], 'name')
+    const allowedNames = new Set([...tools.map(tool => tool.name), ...primitiveGrant])
+    return {
+      availableTools: directTools.filter(tool =>
+        tool.name !== REPL_TOOL_NAME && allowedNames.has(tool.name),
+      ),
+    }
+  }
+  return {
+    availableTools: tools,
+    availableReplPrimitiveToolNames: primitiveGrant,
+  }
+}
+
 export async function* runAgent({
   agentDefinition,
   promptMessages,
@@ -267,6 +314,8 @@ export async function* runAgent({
   maxSteps,
   preserveToolUseResults,
   availableTools,
+  refreshAvailableTools,
+  availableReplPrimitiveToolNames,
   allowedTools,
   onCacheSafeParams,
   contentReplacementState,
@@ -302,11 +351,13 @@ export async function* runAgent({
   maxSteps?: number
   /** Preserve toolUseResult on messages for subagents with viewable transcripts */
   preserveToolUseResults?: boolean
-  /** Precomputed tool pool for the worker agent. Computed by the caller
-   * (AgentTool.tsx) to avoid a circular dependency between runAgent and tools.ts.
-   * Always contains the full tool pool assembled with the worker's own permission
-   * mode, independent of the parent's tool restrictions. */
+  /** Tool pool selected by the caller. AgentTool assembles a worker pool with
+   * the worker's permission mode. Forked commands inherit the parent's pool. */
   availableTools: Tools
+  /** Refreshes the caller's worker pool before applying this agent's restrictions. */
+  refreshAvailableTools?: ToolUseContext['options']['refreshTools']
+  /** When inheriting a wrapped tool pool, limit primitives to the parent's grant. */
+  availableReplPrimitiveToolNames?: readonly string[]
   /** Tool permission rules to add to the agent's session allow rules.
    * When provided, replaces ALL allow rules so the agent only has what's
    * explicitly listed (parent approvals don't leak through). */
@@ -607,9 +658,12 @@ export async function* runAgent({
     }
   }
 
+  const workerInventory = useExactTools ? undefined : refreshAvailableTools?.()
+  const workerToolsAtStart = workerInventory?.tools ?? availableTools
+  const workerClientsAtStart = workerInventory?.mcpClients ?? toolUseContext.options.mcpClients
   const resolvedTools = useExactTools
     ? availableTools
-    : resolveAgentTools(agentDefinition, availableTools, isAsync).resolvedTools
+    : resolveAgentTools(agentDefinition, workerToolsAtStart, isAsync).resolvedTools
 
   const additionalWorkingDirectories = Array.from(
     appState.toolPermissionContext.additionalWorkingDirectories.keys(),
@@ -762,16 +816,16 @@ export async function* runAgent({
     cleanup: mcpCleanup,
   } = await initializeAgentMcpServers(
     agentDefinition,
-    toolUseContext.options.mcpClients,
+    workerClientsAtStart,
   )
 
   // Merge agent MCP tools with resolved agent tools, deduplicating by name.
   // resolvedTools is already deduplicated (see resolveAgentTools), so skip
   // the spread + uniqBy overhead when there are no agent-specific MCP tools.
-  const allTools =
-    agentMcpTools.length > 0
-      ? uniqBy([...resolvedTools, ...agentMcpTools], 'name')
-      : resolvedTools
+  const withAgentMcpTools = (tools: Tools): Tools => agentMcpTools.length > 0
+    ? uniqBy([...tools, ...agentMcpTools], 'name')
+    : tools
+  const allTools = withAgentMcpTools(resolvedTools)
 
   // Build agent-specific options
   const agentOptions: ToolUseContext['options'] = {
@@ -787,6 +841,17 @@ export async function* runAgent({
     permissionSessionId: toolUseContext.options.permissionSessionId,
     appendSystemPrompt: toolUseContext.options.appendSystemPrompt,
     tools: allTools,
+    ...(allTools.some(tool => tool.name === REPL_TOOL_NAME) && {
+      replPrimitiveToolNames: useExactTools
+        ? toolUseContext.options.replPrimitiveToolNames ??
+          getDefaultReplPrimitiveNames(allTools, toolUseContext.options.agentDefinitions.activeAgents)
+        : resolveReplPrimitiveNames({
+            primitiveTools: getReplPrimitiveTools(),
+            sessionTools: allTools,
+            simpleMode: isEnvTruthy(process.env.OPENCLAUDE_SIMPLE),
+            subagent: { definition: agentDefinition, isAsync },
+          }).filter(name => availableReplPrimitiveToolNames?.includes(name) ?? true),
+    }),
     commands: [],
     debug: toolUseContext.options.debug,
     verbose: toolUseContext.options.verbose,
@@ -800,6 +865,7 @@ export async function* runAgent({
       : { type: 'disabled' as const },
     mcpClients: mergedMcpClients,
     mcpResources: toolUseContext.options.mcpResources,
+    mcpInventory: toolUseContext.options.mcpInventory,
     agentDefinitions: toolUseContext.options.agentDefinitions,
     // Fork children (useExactTools path) need querySource on context.options
     // for the recursive-fork guard at AgentTool.tsx call() — it checks
@@ -808,6 +874,25 @@ export async function* runAgent({
     // reads undefined and only the message-scan fallback fires — which
     // autocompact defeats by replacing the fork-boilerplate message.
     ...(useExactTools && { querySource }),
+  }
+  if (refreshAvailableTools && !useExactTools) {
+    const agentClients = mergedMcpClients.slice(workerClientsAtStart.length)
+    let workerTools = workerToolsAtStart
+    let workerClients = workerClientsAtStart
+    let tools = allTools
+    let mcpClients = mergedMcpClients
+    agentOptions.refreshTools = () => {
+      const refreshed = refreshAvailableTools()
+      if (workerTools !== refreshed.tools) {
+        workerTools = refreshed.tools
+        tools = withAgentMcpTools(resolveAgentTools(agentDefinition, workerTools, isAsync).resolvedTools)
+      }
+      if (refreshed.mcpClients && workerClients !== refreshed.mcpClients) {
+        workerClients = refreshed.mcpClients
+        mcpClients = [...workerClients, ...agentClients]
+      }
+      return { tools, mcpClients, replPrimitiveToolNames: agentOptions.replPrimitiveToolNames }
+    }
   }
 
   // Create subagent context using shared helper

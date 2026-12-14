@@ -351,6 +351,61 @@ function getHaikuOption(): ModelOption {
     : getHaiku35Option()
 }
 
+function getFirstPartyClaude5Options(fastMode = false): ModelOption[] {
+  if (!isFirstPartyAnthropicProvider()) {
+    return []
+  }
+  const fable52 = getModelStrings().fable52
+  const opus55 = getModelStrings().opus55
+  const opus5 = getModelStrings().opus5
+  const sonnet55 = getModelStrings().sonnet55
+  const sonnet5 = getModelStrings().sonnet5
+  return [
+    {
+      value: fable52,
+      label: 'Fable 5.2',
+      description: `Fable 5.2 · 1M context${getOpus46PricingSuffix(fastMode, fable52)}`,
+      descriptionForModel:
+        'Claude Fable 5.2. 1M context, adaptive thinking, effort through max.',
+    },
+    {
+      value: opus55,
+      label: 'Opus 5.5',
+      description: `Opus 5.5 · 1M context${getOpus46PricingSuffix(fastMode, opus55)}`,
+      descriptionForModel:
+        'Claude Opus 5.5. 1M context, adaptive thinking, effort through max.',
+    },
+    {
+      value: opus5,
+      label: 'Opus 5',
+      description: `Opus 5 · 1M context${getOpus46PricingSuffix(fastMode, opus5)}`,
+      descriptionForModel:
+        'Claude Opus 5. 1M context, adaptive thinking, effort through max.',
+    },
+    {
+      value: sonnet55,
+      label: 'Sonnet 5.5',
+      description: `Sonnet 5.5 · 1M context${getPricingSuffix(sonnet55)}`,
+      descriptionForModel:
+        'Claude Sonnet 5.5. 1M context, adaptive thinking, effort through max.',
+    },
+    {
+      value: sonnet5,
+      label: 'Sonnet 5',
+      description: `Sonnet 5 · 1M context${getPricingSuffix(sonnet5)}`,
+      descriptionForModel:
+        'Claude Sonnet 5. 1M context, adaptive thinking, effort through max.',
+    },
+    {
+      value: getModelStrings().haiku55,
+      label: 'Haiku 5.5',
+      description: `Haiku 5.5 · 1M context${getPricingSuffix(getModelStrings().haiku55)}`,
+      descriptionForModel:
+        'Claude Haiku 5.5. 1M context, adaptive thinking, effort through max.',
+    },
+  ]
+}
+
 function getMaxOpusOption(fastMode = false): ModelOption {
   return {
     value: 'opus',
@@ -517,7 +572,7 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
   // route-catalog scope) because users with a local profile active still need
   // the unified `/model` switcher to surface every other configured profile —
   // otherwise they have to round-trip through `/provider` (issue #1119).
-  const profileEnvApplied = process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED === '1'
+  const profileEnvApplied = process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED === '1'
   const profileModelOptions: ModelOption[] = []
   let activeProfileId: string | undefined
   if (profileEnvApplied) {
@@ -632,6 +687,7 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
 
     return [
       getDefaultOptionForUser(),
+      ...getFirstPartyClaude5Options(fastMode),
       ...antModelOptions,
       getMergedOpus1MOption(fastMode),
       getSonnet46Option(),
@@ -645,6 +701,7 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
     if (isMaxSubscriber() || isTeamPremiumSubscriber()) {
       // Max and Team Premium users: Opus is default, show Sonnet as alternative
       const premiumOptions = [getDefaultOptionForUser(fastMode)]
+      premiumOptions.push(...getFirstPartyClaude5Options(fastMode))
       if (!isOpus1mMergeEnabled() && checkOpus1mAccess()) {
         premiumOptions.push(getMaxOpus46_1MOption(fastMode))
       }
@@ -661,6 +718,7 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
 
     // Pro/Team Standard/Enterprise users: Sonnet is default, show Opus as alternative
     const standardOptions = [getDefaultOptionForUser(fastMode)]
+    standardOptions.push(...getFirstPartyClaude5Options(fastMode))
     if (checkSonnet1mAccess()) {
       standardOptions.push(getMaxSonnet46_1MOption())
     }
@@ -710,6 +768,7 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
   // PAYG 1P API: Default (Sonnet) + Sonnet 1M + Opus 4.8 + Opus 4.7 + Opus 4.6 + Opus 1M + Haiku
   if (getAPIProvider() === 'firstParty' && isFirstPartyAnthropicBaseUrl()) {
     const payg1POptions = [getDefaultOptionForUser(fastMode)]
+    payg1POptions.push(...getFirstPartyClaude5Options(fastMode))
     if (checkSonnet1mAccess()) {
       payg1POptions.push(getSonnet46_1MOption())
     }
@@ -918,7 +977,7 @@ function normalizeRouteModelOptionKey(model: string): string {
 }
 
 function getActiveOpenAIRouteId(): string | null {
-  const openAIFlag = process.env.CLAUDE_CODE_USE_OPENAI?.trim().toLowerCase()
+  const openAIFlag = process.env.OPENCLAUDE_USE_OPENAI?.trim().toLowerCase()
   if (!openAIFlag || ['0', 'false', 'no', 'off'].includes(openAIFlag)) {
     return null
   }
@@ -1098,7 +1157,7 @@ export function getModelOptions(fastMode = false): ModelOption[] {
     return filterModelOptionsByAllowlist(getModelOptionsBase(fastMode))
   }
 
-  const activeProfile = process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED === '1'
+  const activeProfile = process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED === '1'
     ? getActiveProviderProfile()
     : undefined
   const configuredOptions = activeProfile

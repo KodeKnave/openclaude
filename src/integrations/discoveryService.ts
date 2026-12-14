@@ -65,7 +65,7 @@ export type RouteReadinessResult =
 function shouldSkipNonessentialDiscoveryTraffic(): boolean {
   return (
     isEssentialTrafficOnly() ||
-    Boolean(process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)
+    Boolean(process.env.OPENCLAUDE_DISABLE_NONESSENTIAL_TRAFFIC)
   )
 }
 
@@ -246,8 +246,7 @@ function getRouteDiscoveryApiKey(
     resolveRouteCredentialValue({
       routeId,
       baseUrl,
-      processEnv:
-        supportsCustomDiscoveryAuth(routeId) ? options?.processEnv ?? process.env : process.env,
+      processEnv: options?.processEnv ?? process.env,
     }),
   )
 }
@@ -266,10 +265,13 @@ export async function resolveDiscoveryRequestOptions<
   resolverOptions?: { refreshXaiOAuth?: boolean },
 ): Promise<T> {
   const next = { ...(options ?? {}) } as T
-  if (supportsCustomDiscoveryAuth(routeId)) {
+  if (supportsCustomDiscoveryAuth(routeId) || routeId === 'rapid-mlx') {
     // Profile activation can change the global env while cache I/O is pending.
     next.processEnv = { ...(next.processEnv ?? process.env) }
     return next
+  }
+  if (next.processEnv) {
+    next.processEnv = { ...next.processEnv }
   }
   if (getRouteDiscoveryApiKey(routeId, next) || routeId !== 'xai') {
     return next
@@ -489,7 +491,8 @@ export async function discoverModelsForRoute(
   }
 
   const staticEntries = getCatalogEntries(routeId)
-  if (!catalog.discovery) {
+  if (!catalog.discovery ||
+      (routeId === 'chatgpt-plan' && shouldSkipNonessentialDiscoveryTraffic())) {
     return {
       routeId,
       models: filterAvailableCatalogEntries(staticEntries),
@@ -499,13 +502,37 @@ export async function discoverModelsForRoute(
     }
   }
 
+  // The plan catalog belongs to the current grant. Never share the generic
+  // OpenAI URL cache, or store the plan bearer in discovery options.
+  if (routeId === 'chatgpt-plan') {
+    try {
+      const { listChatGPTPlanModels } = await import('../services/api/chatgptPlan.js')
+      const models = await listChatGPTPlanModels()
+      return { routeId, models, discoveredModelCount: models.length, stale: false, error: null, source: 'network' }
+    } catch (error) {
+      return {
+        routeId, models: [], stale: false, source: 'error',
+        error: { message: (error as Error).message, recordedAt: Date.now() },
+      }
+    }
+  }
+
   const ttlMs = getDiscoveryCacheTtlMs(routeId)
   // Cache-only reads must not refresh an OAuth token: discovery can be
   // disabled by privacy policy, and a refresh can rotate the bearer before a
-  // fresh cached result is checked.
-  const cachedOptions = await resolveDiscoveryRequestOptions(routeId, options, {
-    refreshXaiOAuth: false,
-  })
+  // fresh cached result is checked. Snapshot processEnv before cache I/O so
+  // keyless discovery cannot pick up a later profile's ambient key.
+  const snapshotOptions = {
+    ...(options ?? {}),
+    processEnv: { ...(options?.processEnv ?? process.env) },
+  }
+  const cachedOptions = await resolveDiscoveryRequestOptions(
+    routeId,
+    snapshotOptions,
+    {
+      refreshXaiOAuth: false,
+    },
+  )
   const cacheKey = getDiscoveryCacheKey(routeId, cachedOptions)
   if (!cachedOptions.forceRefresh && ttlMs > 0) {
     const cached = await getCachedModels(cacheKey, ttlMs)
@@ -554,7 +581,9 @@ export async function discoverModelsForRoute(
   try {
     const discoveryOptions = await resolveDiscoveryRequestOptions(
       routeId,
-      supportsCustomDiscoveryAuth(routeId) ? cachedOptions : options,
+      routeId === 'xai'
+        ? { ...options, processEnv: cachedOptions.processEnv }
+        : cachedOptions,
     )
     const discoveryCacheKey = getDiscoveryCacheKey(routeId, discoveryOptions)
     const discovered = await runDiscovery(routeId, discoveryOptions)
@@ -621,9 +650,17 @@ export async function refreshStartupDiscoveryForRoute(
   }
 
   const ttlMs = getDiscoveryCacheTtlMs(routeId)
-  const cachedOptions = await resolveDiscoveryRequestOptions(routeId, options, {
-    refreshXaiOAuth: false,
-  })
+  const snapshotOptions = {
+    ...(options ?? {}),
+    processEnv: { ...(options?.processEnv ?? process.env) },
+  }
+  const cachedOptions = await resolveDiscoveryRequestOptions(
+    routeId,
+    snapshotOptions,
+    {
+      refreshXaiOAuth: false,
+    },
+  )
   const cacheKey = getDiscoveryCacheKey(routeId, cachedOptions)
   if (ttlMs > 0) {
     const cached = await getCachedModels(cacheKey, ttlMs)
@@ -641,7 +678,9 @@ export async function refreshStartupDiscoveryForRoute(
   }
 
   return discoverModelsForRoute(routeId, {
-    ...(supportsCustomDiscoveryAuth(routeId) ? cachedOptions : options),
+    ...(routeId === 'xai'
+      ? { ...options, processEnv: cachedOptions.processEnv }
+      : cachedOptions),
     forceRefresh: true,
   })
 }

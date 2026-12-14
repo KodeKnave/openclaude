@@ -23,6 +23,7 @@ import { REPL_TOOL_NAME } from '../../tools/REPLTool/constants.js'
 import { SEND_MESSAGE_TOOL_NAME } from '../../tools/SendMessageTool/constants.js'
 import type { AssistantMessage } from '../../types/message.js'
 import { extractOutputRedirections } from '../bash/commands.js'
+import { getAutoModeEndpointTrust } from '../betas.js'
 import { logForDebugging } from '../debug.js'
 import { AbortError, toError } from '../errors.js'
 import { logError } from '../log.js'
@@ -359,6 +360,8 @@ import {
 import {
   classifyYoloAction,
   formatActionForClassifier,
+  isJsonlTranscriptEnabled,
+  MAX_CLASSIFIER_BLOCK_VALUE_CHARS,
 } from './yoloClassifier.js'
 
 const PERMISSION_RULE_SOURCES = [
@@ -466,13 +469,14 @@ export function createPermissionRequestMessage(
 }
 
 export function getDenyRules(context: ToolPermissionContext): PermissionRule[] {
-  return PERMISSION_RULE_SOURCES.flatMap(source =>
+  const rules = PERMISSION_RULE_SOURCES.flatMap<PermissionRule>(source =>
     (context.alwaysDenyRules[source] || []).map(ruleString => ({
       source,
       ruleBehavior: 'deny',
       ruleValue: permissionRuleValueFromString(ruleString),
     })),
   )
+  return context.workspaceDenyRules ? rules.concat(context.workspaceDenyRules) : rules
 }
 
 export function getAskRules(context: ToolPermissionContext): PermissionRule[] {
@@ -821,6 +825,28 @@ async function resolvePermissionRequestHooksForHeadlessAgent(
   return null
 }
 
+// The classifier never receives input.code raw: toCompactBlock in
+// yoloClassifier.ts serializes the tool_use block first. JSONL mode
+// JSON-escapes the script inside a {"REPL":"..."} line, so escape-heavy
+// content inflates well beyond the raw length; legacy mode adds the
+// `REPL ` prefix and trailing newline. Measure the serialized form so the
+// guard trips exactly when the classifier input budget is exceeded. Because
+// escaping only inflates, any script passing this guard is also short enough
+// that truncateClassifierValue never truncates it before classification.
+export function replClassifierAppliesForMode(
+  mode: PermissionMode,
+  autoModeActive: boolean,
+): boolean {
+  return mode === 'auto' || (mode === 'plan' && autoModeActive)
+}
+
+function measureReplClassifierRepresentation(code: string): number {
+  if (isJsonlTranscriptEnabled()) {
+    return jsonStringify({ [REPL_TOOL_NAME]: code }).length + 1
+  }
+  return `${REPL_TOOL_NAME} ${code}\n`.length
+}
+
 async function hasPermissionsToUseToolWithModeHandling(
   tool: Tool,
   input: Record<string, unknown>,
@@ -865,13 +891,34 @@ async function hasPermissionsToUseToolWithModeHandling(
         message: DONT_ASK_REJECT_MESSAGE(tool.name),
       }
     }
+    const replClassifierApplies = replClassifierAppliesForMode(
+      appState.toolPermissionContext.mode,
+      autoModeStateModule?.isAutoModeActive() ?? false,
+    )
+    const oversizedReplScript =
+      replClassifierApplies &&
+      tool.name === REPL_TOOL_NAME &&
+      typeof input.code === 'string' &&
+      measureReplClassifierRepresentation(input.code) > MAX_CLASSIFIER_BLOCK_VALUE_CHARS
+    let promptResult = result
+    if (oversizedReplScript) {
+      logForDebugging(
+        `Skipping auto mode classifier for ${tool.name}: REPL script exceeds the classifier input budget`,
+      )
+      promptResult = {
+        ...result,
+        message: `REPL scripts whose serialized classifier form exceeds ${MAX_CLASSIFIER_BLOCK_VALUE_CHARS.toLocaleString('en-US')} characters require manual approval because auto mode cannot classify the complete script.`,
+      }
+    }
+
     // Apply auto mode: use AI classifier instead of prompting user
     // Check this BEFORE shouldAvoidPermissionPrompts so classifiers work in headless mode
     if (
       feature('TRANSCRIPT_CLASSIFIER') &&
-      (appState.toolPermissionContext.mode === 'auto' ||
-        (appState.toolPermissionContext.mode === 'plan' &&
-          (autoModeStateModule?.isAutoModeActive() ?? false)))
+      replClassifierApplies &&
+      !oversizedReplScript &&
+      // The endpoint can change without a model change or a new gate check.
+      getAutoModeEndpointTrust() !== false
     ) {
       // Non-classifier-approvable safetyCheck decisions stay immune to ALL
       // auto-approve paths: the acceptEdits fast-path, the safe-tool allowlist,
@@ -1072,14 +1119,32 @@ async function hasPermissionsToUseToolWithModeHandling(
           ? 'blocked'
           : 'allowed'
 
-      // Compute classifier cost in USD for overhead analysis
-      const classifierCostUSD =
-        classifierResult.usage && classifierResult.model
+      // Price each classifier request on its own. The combined usage total
+      // is only for telemetry; summing the tokens first would treat two
+      // short Haiku 5.5 prompts as one long prompt.
+      const stage1CostUSD =
+        classifierResult.stage1Usage && classifierResult.model
           ? calculateCostFromTokens(
               classifierResult.model,
-              classifierResult.usage,
+              classifierResult.stage1Usage,
             )
           : undefined
+      const stage2CostUSD =
+        classifierResult.stage2Usage && classifierResult.model
+          ? calculateCostFromTokens(
+              classifierResult.model,
+              classifierResult.stage2Usage,
+            )
+          : undefined
+      const classifierCostUSD =
+        stage1CostUSD !== undefined || stage2CostUSD !== undefined
+          ? (stage1CostUSD ?? 0) + (stage2CostUSD ?? 0)
+          : classifierResult.usage && classifierResult.model
+            ? calculateCostFromTokens(
+                classifierResult.model,
+                classifierResult.usage,
+              )
+            : undefined
       logEvent('tengu_auto_mode_decision', {
         decision:
           yoloDecision as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1133,13 +1198,7 @@ async function hasPermissionsToUseToolWithModeHandling(
           classifierResult.stage1RequestId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         classifierStage1MsgId:
           classifierResult.stage1MsgId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        classifierStage1CostUSD:
-          classifierResult.stage1Usage && classifierResult.model
-            ? calculateCostFromTokens(
-                classifierResult.model,
-                classifierResult.stage1Usage,
-              )
-            : undefined,
+        classifierStage1CostUSD: stage1CostUSD,
         classifierStage2InputTokens: classifierResult.stage2Usage?.inputTokens,
         classifierStage2OutputTokens:
           classifierResult.stage2Usage?.outputTokens,
@@ -1152,13 +1211,7 @@ async function hasPermissionsToUseToolWithModeHandling(
           classifierResult.stage2RequestId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         classifierStage2MsgId:
           classifierResult.stage2MsgId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        classifierStage2CostUSD:
-          classifierResult.stage2Usage && classifierResult.model
-            ? calculateCostFromTokens(
-                classifierResult.model,
-                classifierResult.stage2Usage,
-              )
-            : undefined,
+        classifierStage2CostUSD: stage2CostUSD,
       })
 
       if (classifierResult.durationMs !== undefined) {
@@ -1283,7 +1336,7 @@ async function hasPermissionsToUseToolWithModeHandling(
         toolUseID,
         context,
         appState.toolPermissionContext.mode,
-        result.suggestions,
+        promptResult.suggestions,
       )
       if (hookDecision) {
         return hookDecision
@@ -1294,7 +1347,7 @@ async function hasPermissionsToUseToolWithModeHandling(
           type: 'asyncAgent',
           reason: 'Permission prompts are not available in this context',
         },
-        message: AUTO_REJECT_MESSAGE(tool.name),
+        message: oversizedReplScript ? promptResult.message : AUTO_REJECT_MESSAGE(tool.name),
       }
     }
 
@@ -1302,7 +1355,7 @@ async function hasPermissionsToUseToolWithModeHandling(
     // point would wait on a user prompt, so deny it instead. Runs last in the
     // ask block so dontAsk mode, auto-mode classification, and headless deny
     // keep their existing precedence.
-    return suppressPromptIfConfigured(tool, result)
+    return suppressPromptIfConfigured(tool, promptResult)
   }
 
   return result
@@ -1798,6 +1851,15 @@ export async function checkPlanModePermissions(
       context.agentId,
     )
   ) {
+    return null
+  }
+
+  // REPL is a transparent orchestration wrapper with no direct filesystem,
+  // process, or network capability. Every inner effect passes back through
+  // this same plan-mode guard under the inner tool identity, so the wrapper
+  // itself is safe to use for read-only planning even though a particular
+  // script may contain mutations that will be denied when reached.
+  if (tool.name === REPL_TOOL_NAME) {
     return null
   }
 

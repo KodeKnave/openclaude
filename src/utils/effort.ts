@@ -4,6 +4,7 @@ import { getInitialSettings } from './settings/settings.js'
 import { isProSubscriber, isMaxSubscriber, isTeamSubscriber } from './auth.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { getAPIProvider } from './model/providers.js'
+import { isClaude5ModelId } from './model/modelIdMatch.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
 import { getAntModelOverrideConfig, resolveAntModel } from './model/antModels.js'
 import { baseUrlSupportsResponsesAutoRoute, supportsCodexReasoningEffort } from '../services/api/providerConfig.js'
@@ -537,7 +538,8 @@ function legacyModelSupportsEffort(
   // variations (e.g. `claude-opus-4-7`, `opencode-claude-opus-4-8`).
   if (
     nativeTransport === 'anthropic' &&
-    (m.includes('opus-4-5') || m.includes('opus-4-6') ||
+    (isClaude5ModelId(m) ||
+      m.includes('opus-4-5') || m.includes('opus-4-6') ||
       m.includes('opus-4-7') || m.includes('opus-4-8') ||
       m.includes('sonnet-4-6'))
   ) {
@@ -559,7 +561,7 @@ function legacyModelSupportsEffort(
   }
   if (
     isEnvTruthy(
-      (context?.processEnv ?? process.env).CLAUDE_CODE_ALWAYS_ENABLE_EFFORT,
+      (context?.processEnv ?? process.env).OPENCLAUDE_ALWAYS_ENABLE_EFFORT,
     )
   ) {
     return true
@@ -796,7 +798,12 @@ function legacyModelSupportsMaxEffort(
   if (supported3P !== undefined) {
     return supported3P
   }
-  if (model.toLowerCase().includes('opus-4-6') || model.toLowerCase().includes('opus-4-7') || model.toLowerCase().includes('opus-4-8')) {
+  if (
+    isClaude5ModelId(model) ||
+    model.toLowerCase().includes('opus-4-6') ||
+    model.toLowerCase().includes('opus-4-7') ||
+    model.toLowerCase().includes('opus-4-8')
+  ) {
     return true
   }
   if (process.env.USER_TYPE === 'ant' && resolveAntModel(model)) {
@@ -826,7 +833,11 @@ function legacyModelSupportsXHighEffort(
   if (modelUsesOpenAIEffort(model, context)) {
     return true
   }
-  if (model.toLowerCase().includes('opus-4-7') || model.toLowerCase().includes('opus-4-8')) {
+  if (
+    isClaude5ModelId(model) ||
+    model.toLowerCase().includes('opus-4-7') ||
+    model.toLowerCase().includes('opus-4-8')
+  ) {
     return true
   }
   return false
@@ -946,6 +957,19 @@ export function standardEffortToOpenAI(level: EffortLevel): OpenAIEffortLevel {
   return level as OpenAIEffortLevel
 }
 
+/**
+ * Effort value the OpenAI-compatible client hands to an Anthropic Messages shim.
+ * Older models still use `xhigh` as the wire form of `max`. Claude 5 accepts
+ * both, so a selected `max` must not be rewritten before the request planner.
+ */
+export function shimWireEffort(
+  model: string,
+  level: EffortLevel,
+): OpenAIShimEffortLevel {
+  if (level === 'max' && isClaude5ModelId(model)) return 'max'
+  return standardEffortToOpenAI(level)
+}
+
 function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1)
 }
@@ -1053,7 +1077,7 @@ export function clampUltracodeEffort(
     // Mirror resolveAppliedEffort's ultracode mapping (xhigh when supported,
     // else high) so the startup/display clamp and the env/app-state resolution
     // send the SAME effort to the API. Hardcoding 'max' here meant
-    // `--effort ultracode` (clamped to app state) and `CLAUDE_CODE_EFFORT_LEVEL=ultracode`
+    // `--effort ultracode` (clamped to app state) and `OPENCLAUDE_EFFORT_LEVEL=ultracode`
     // (resolved live) diverged on max-capable-but-not-xhigh models like opus-4-6.
     return modelSupportsXHighEffort(model, context) ? 'xhigh' : 'high'
   }
@@ -1061,7 +1085,7 @@ export function clampUltracodeEffort(
 }
 
 export function getEffortEnvOverride(): EffortValue | null | undefined {
-  const envOverride = process.env.CLAUDE_CODE_EFFORT_LEVEL
+  const envOverride = process.env.OPENCLAUDE_EFFORT_LEVEL
   return envOverride?.toLowerCase() === 'unset' ||
     envOverride?.toLowerCase() === 'auto'
     ? null
@@ -1071,7 +1095,7 @@ export function getEffortEnvOverride(): EffortValue | null | undefined {
 /**
  * Resolve the effort value that will actually be sent to the API for a given
  * model, following the full precedence chain:
- *   env CLAUDE_CODE_EFFORT_LEVEL → appState.effortValue → model default
+ *   env OPENCLAUDE_EFFORT_LEVEL → appState.effortValue → model default
  *
  * Returns undefined when no effort parameter should be sent (env set to
  * 'unset', or no default exists for the model).
@@ -1163,9 +1187,9 @@ export function getDisplayedEffortLevel(
   // `ultracode` is a meta-mode (the standing multi-agent permission), not just
   // an API effort alias, so surface it as the current level rather than the
   // `xhigh`/`high` it maps to at the API boundary — but only when it is the
-  // EFFECTIVE effort. CLAUDE_CODE_EFFORT_LEVEL takes precedence over app state
+  // EFFECTIVE effort. OPENCLAUDE_EFFORT_LEVEL takes precedence over app state
   // (see resolveAppliedEffort), so `--effort ultracode` with
-  // CLAUDE_CODE_EFFORT_LEVEL=high must show high, matching the API and the
+  // OPENCLAUDE_EFFORT_LEVEL=high must show high, matching the API and the
   // permission gate rather than the stale session value.
   const envOverride = getEffortEnvOverride()
   const effectiveEffort =
@@ -1191,7 +1215,7 @@ export function getEffortSuffix(
   if (effortValue === undefined) return ''
   // Surface the ultracode meta-mode here too (Logo/Spinner), consistent with
   // getDisplayedEffortLevel — but only when it is the EFFECTIVE effort, so a
-  // CLAUDE_CODE_EFFORT_LEVEL override wins over the session value rather than
+  // OPENCLAUDE_EFFORT_LEVEL override wins over the session value rather than
   // showing ultracode for a turn the API runs at a different effort.
   const envOverride = getEffortEnvOverride()
   const effectiveEffort =

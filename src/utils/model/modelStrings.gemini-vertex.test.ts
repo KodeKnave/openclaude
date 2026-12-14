@@ -23,7 +23,7 @@ test.each(['flag'] as const)(
         const { getAPIProvider } = await import('./src/utils/model/providers.ts')
         const { getHardcodedTeammateModelFallback } = await import('./src/utils/swarm/teammateModel.ts')
         const { getPrimaryModel } = await import('./src/utils/providerModels.ts')
-        process.env.CLAUDE_CODE_USE_GEMINI_VERTEX = '1'
+        process.env.OPENCLAUDE_USE_GEMINI_VERTEX = '1'
         const provider = getAPIProvider()
         const display = models.renderModelName('gemini-2.5-flash')
         await strings.ensureModelStringsInitialized()
@@ -56,7 +56,7 @@ test.each(['flag'] as const)(
         expect(model.length).toBeGreaterThan(0)
       }
       expect(output.native.main).toBe('gemini-3.8-flash')
-      expect(output.native.teammate).toBe('gemini-2.5-pro')
+      expect(output.native.teammate).toBe('gemini-3.8-flash')
       expect(output.overriddenTeammate).toBe('gemini-3.5-flash')
       expect(output.restoredProvider).toBe('firstParty')
       expect(output.restoredModel).toBe('claude-sonnet-4-6')

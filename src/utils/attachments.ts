@@ -130,6 +130,7 @@ import {
   formatAgentLine,
   shouldInjectAgentListInMessages,
 } from '../tools/AgentTool/prompt.js'
+import { REPL_TOOL_NAME } from '../tools/REPLTool/constants.js'
 import { filterDeniedAgents } from './permissions/permissions.js'
 import { getSubscriptionType } from './auth.js'
 import { mcpInfoFromString } from '../services/mcp/mcpStringUtils.js'
@@ -793,8 +794,8 @@ export async function getAttachments(
   options?: { skipSkillDiscovery?: boolean },
 ): Promise<Attachment[]> {
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS) ||
-    isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
+    isEnvTruthy(process.env.OPENCLAUDE_DISABLE_ATTACHMENTS) ||
+    isEnvTruthy(process.env.OPENCLAUDE_SIMPLE)
   ) {
     // query.ts:removeFromQueue dequeues these unconditionally after
     // getAttachmentMessages runs — returning [] here silently drops them.
@@ -1528,8 +1529,8 @@ export function getUltrathinkEffortAttachment(
   // This helper is also used by speculative paths, which do not call
   // getAttachments(). Keep their behavior aligned with its global opt-out.
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS) ||
-    isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
+    isEnvTruthy(process.env.OPENCLAUDE_DISABLE_ATTACHMENTS) ||
+    isEnvTruthy(process.env.OPENCLAUDE_SIMPLE)
   ) {
     return []
   }
@@ -1551,9 +1552,9 @@ export function getUltracodePermissionAttachment(toolUseContext: ToolUseContext)
   const effortValue = toolUseContext.getAppState().effortValue
   const envOverride = getEffortEnvOverride()
   // Mirror resolveAppliedEffort's precedence so the permission tracks the effort
-  // the API actually runs with: a set CLAUDE_CODE_EFFORT_LEVEL wins over app
+  // the API actually runs with: a set OPENCLAUDE_EFFORT_LEVEL wins over app
   // state, and `null` (auto/unset) clears it. Otherwise `/effort ultracode` with
-  // CLAUDE_CODE_EFFORT_LEVEL=high would still leak ultracode_mode for a turn the
+  // OPENCLAUDE_EFFORT_LEVEL=high would still leak ultracode_mode for a turn the
   // API runs at high.
   const effectiveEffort =
     envOverride === null ? undefined : (envOverride ?? effortValue)
@@ -1616,8 +1617,14 @@ export function getAgentListingDeltaAttachment(
   messages: Message[] | undefined,
 ): Attachment[] {
   if (!shouldInjectAgentListInMessages()) return []
+  // In Code Mode the REPL tool description owns the agent catalog.
+  // Suppress this attachment whenever REPL is present so the model receives
+  // one catalog rather than duplicate or conflicting listings.
+  if (toolUseContext.options.tools.some(t => toolMatchesName(t, REPL_TOOL_NAME))) {
+    return []
+  }
 
-  // Skip if AgentTool isn't in the pool — the listing would be unactionable.
+  // Skip if AgentTool is not in the pool because the listing would be unactionable.
   if (
     !toolUseContext.options.tools.some(t => toolMatchesName(t, AGENT_TOOL_NAME))
   ) {
@@ -2136,7 +2143,7 @@ async function processAtMentionedFiles(
 }
 
 export function isFileMentionsDisabledByEnv(): boolean {
-  return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS)
+  return isEnvTruthy(process.env.OPENCLAUDE_DISABLE_FILE_MENTIONS)
 }
 
 async function processAtMentionedFilesWithDependencies(
@@ -4245,7 +4252,7 @@ function getTokenUsageAttachment(
   messages: Message[],
   model: string,
 ): Attachment[] {
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT)) {
+  if (!isEnvTruthy(process.env.OPENCLAUDE_ENABLE_TOKEN_USAGE_ATTACHMENT)) {
     return []
   }
 
@@ -4334,7 +4341,7 @@ async function getVerifyPlanReminderAttachment(
 ): Promise<Attachment[]> {
   if (
     process.env.USER_TYPE !== 'ant' ||
-    !isEnvTruthy(process.env.CLAUDE_CODE_VERIFY_PLAN)
+    !isEnvTruthy(process.env.OPENCLAUDE_VERIFY_PLAN)
   ) {
     return []
   }

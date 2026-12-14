@@ -597,6 +597,38 @@ export function isCanonicalRequestyInferenceBaseUrl(
   }
 }
 
+const STRAITLY_CANONICAL_INFERENCE_BASE_URL = 'https://api.straitly.ai/v1'
+
+/**
+ * Straitly serves its OpenAI-compatible /v1 API at https://api.straitly.ai/v1.
+ * Only that exact https origin with the /v1 path may receive STRAITLY_API_KEY.
+ */
+export function isCanonicalStraitlyInferenceBaseUrl(
+  value: string | undefined,
+): boolean {
+  const trimmed = value?.trim()
+  if (!trimmed) {
+    return false
+  }
+
+  try {
+    const canonical = new URL(STRAITLY_CANONICAL_INFERENCE_BASE_URL)
+    const candidate = new URL(trimmed)
+    return (
+      candidate.protocol === 'https:' &&
+      !candidate.port &&
+      !candidate.username &&
+      !candidate.password &&
+      !candidate.search &&
+      !candidate.hash &&
+      candidate.hostname.toLowerCase() === canonical.hostname.toLowerCase() &&
+      candidate.pathname.replace(/\/+$/, '') === '/v1'
+    )
+  } catch {
+    return false
+  }
+}
+
 const MERGE_GATEWAY_CANONICAL_INFERENCE_BASE_URL = 'https://api-gateway.merge.dev/v1/openai'
 
 export function isCanonicalMergeGatewayInferenceBaseUrl(
@@ -1000,14 +1032,14 @@ function hasNoExplicitNonOpenAICompatibleProvider(
   processEnv: NodeJS.ProcessEnv,
 ): boolean {
   return (
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_OPENAI) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_GITHUB) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_GEMINI_VERTEX) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_GEMINI) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_MISTRAL) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_BEDROCK) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_VERTEX) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_FOUNDRY)
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_OPENAI) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI_VERTEX) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_MISTRAL) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_BEDROCK) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_VERTEX) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_FOUNDRY)
   )
 }
 
@@ -1015,12 +1047,12 @@ function hasNoExplicitNonOpenAIProvider(
   processEnv: NodeJS.ProcessEnv,
 ): boolean {
   return (
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_GITHUB) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_GEMINI) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_MISTRAL) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_BEDROCK) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_VERTEX) &&
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_FOUNDRY)
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_MISTRAL) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_BEDROCK) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_VERTEX) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_FOUNDRY)
   )
 }
 
@@ -1181,7 +1213,7 @@ export function hasApismartEnvOnlyProviderIntent(
   processEnv: NodeJS.ProcessEnv = process.env,
 ): boolean {
   // Match AIMLAPI: ApiSmart is an OpenAI-compatible dedicated-key route, so a
-  // lingering CLAUDE_CODE_USE_OPENAI=1 from a prior OpenAI session must not
+  // lingering OPENCLAUDE_USE_OPENAI=1 from a prior OpenAI session must not
   // suppress env-only ApiSmart identity. Only true non-OpenAI providers
   // (Gemini/GitHub/Bedrock/...) block this intent.
   return (
@@ -1201,8 +1233,8 @@ export function hasConcentrateEnvOnlyProviderIntent(
   return (
     hasUsableOpenAICredential(processEnv.CONCENTRATE_API_KEY) &&
     !hasConflictingOpenAIBaseUrlForRoute(processEnv, isConcentrateBaseUrl) &&
-    !(processEnv.CLAUDE_CODE_USE_OPENAI !== undefined &&
-      !isEnvTruthy(processEnv.CLAUDE_CODE_USE_OPENAI)) &&
+    !(processEnv.OPENCLAUDE_USE_OPENAI !== undefined &&
+      !isEnvTruthy(processEnv.OPENCLAUDE_USE_OPENAI)) &&
     hasNoExplicitNonOpenAIProvider(processEnv)
   )
 }
@@ -1213,8 +1245,8 @@ export function hasApiRouteEnvOnlyProviderIntent(
   return (
     hasUsableOpenAICredential(processEnv.API_ROUTE_API_KEY) &&
     !hasConflictingOpenAIBaseUrlForRoute(processEnv, isApiRouteBaseUrl) &&
-    !(processEnv.CLAUDE_CODE_USE_OPENAI !== undefined &&
-      !isEnvTruthy(processEnv.CLAUDE_CODE_USE_OPENAI)) &&
+    !(processEnv.OPENCLAUDE_USE_OPENAI !== undefined &&
+      !isEnvTruthy(processEnv.OPENCLAUDE_USE_OPENAI)) &&
     hasNoExplicitNonOpenAIProvider(processEnv)
   )
 }
@@ -1417,6 +1449,13 @@ export function resolveRouteCredentialValue(
   ) {
     return undefined
   }
+  if (
+    routeId === 'straitly' &&
+    options?.baseUrl !== undefined &&
+    !isCanonicalStraitlyInferenceBaseUrl(options.baseUrl)
+  ) {
+    return undefined
+  }
 
   return getRouteCredentialValue(routeId, processEnv)
 }
@@ -1513,8 +1552,9 @@ export function resolveRouteIdFromBaseUrl(
     return null
   }
 
+  // The public OpenAI URL alone never selects ChatGPT plan billing.
   const routes = getAllRoutes().filter(route =>
-    options?.requireDiscovery ? Boolean(route.catalog?.discovery) : true,
+    route.id !== 'chatgpt-plan' && (!options?.requireDiscovery || route.catalog?.discovery),
   )
 
   for (const route of routes) {
@@ -1551,6 +1591,13 @@ export function resolveRouteIdFromBaseUrl(
         route.id === 'api-route' &&
         !isCanonicalApiRouteInferenceBaseUrl(baseUrl)
       ) {
+        continue
+      }
+      // Rapid-MLX defaults to http://localhost:8000/v1, which is also vLLM's
+      // default and a common local OpenAI-compatible port. Keep URL-only
+      // resolution neutral so generic/vLLM setups on port 8000 stay `custom`;
+      // Rapid-MLX is selected only via its explicit preset, flag, or route id.
+      if (route.id === 'rapid-mlx') {
         continue
       }
       return route.id
@@ -1635,6 +1682,11 @@ function profileRouteHonorsBaseUrlBoundary(
   return true
 }
 
+export function isChatGPTPlanRoute(env: NodeJS.ProcessEnv): boolean {
+  return isEnvTruthy(env.OPENCLAUDE_USE_OPENAI) &&
+    env.OPENCLAUDE_PROVIDER_ROUTE_ID === 'chatgpt-plan'
+}
+
 export function resolveActiveRouteIdFromEnv(
   processEnv: NodeJS.ProcessEnv = process.env,
   options?: {
@@ -1642,22 +1694,22 @@ export function resolveActiveRouteIdFromEnv(
     activeProfileBaseUrl?: string
   },
 ): string | null {
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_GEMINI_VERTEX)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI_VERTEX)) {
     return 'gemini-vertex'
   }
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_GEMINI)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI)) {
     return 'gemini'
   }
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_MISTRAL)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_MISTRAL)) {
     return 'mistral'
   }
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_GITHUB)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB)) {
     return 'github'
   }
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_BEDROCK)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_BEDROCK)) {
     return 'bedrock'
   }
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_VERTEX)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_VERTEX)) {
     return 'vertex'
   }
 
@@ -1669,7 +1721,7 @@ export function resolveActiveRouteIdFromEnv(
     : undefined
   const knownAnthropicRoute = resolveRouteIdFromBaseUrl(anthropicBaseUrl)
   if (
-    !isEnvTruthy(processEnv.CLAUDE_CODE_USE_OPENAI) &&
+    !isEnvTruthy(processEnv.OPENCLAUDE_USE_OPENAI) &&
     anthropicBaseUrl &&
     hasNonEmptyEnvValue(processEnv.ANTHROPIC_MODEL) &&
     (hasNonEmptyEnvValue(processEnv.ANTHROPIC_AUTH_TOKEN) ||
@@ -1682,10 +1734,12 @@ export function resolveActiveRouteIdFromEnv(
     return 'custom-anthropic'
   }
 
+  if (isChatGPTPlanRoute(processEnv)) return 'chatgpt-plan'
+
   const envOnlyRouteId = resolveEnvOnlyProviderRouteId(processEnv)
   if (envOnlyRouteId) return envOnlyRouteId
 
-  if (isEnvTruthy(processEnv.CLAUDE_CODE_USE_OPENAI)) {
+  if (isEnvTruthy(processEnv.OPENCLAUDE_USE_OPENAI)) {
     const baseUrl = hasNonEmptyEnvValue(processEnv.OPENAI_BASE_URL)
       ? processEnv.OPENAI_BASE_URL
       : hasNonEmptyEnvValue(processEnv.OPENAI_API_BASE)
@@ -1696,6 +1750,26 @@ export function resolveActiveRouteIdFromEnv(
 
     if (matchedRoute) {
       return matchedRoute
+    }
+
+    // Rapid-MLX deliberately does not claim http://localhost:8000/v1 globally,
+    // so honor explicit Rapid-MLX selection via its stamped route id or an
+    // active Rapid-MLX profile whose saved endpoint matches the current URL.
+    if (processEnv.OPENCLAUDE_PROVIDER_ROUTE_ID?.trim() === 'rapid-mlx') {
+      return 'rapid-mlx'
+    }
+
+    if (options?.activeProfileProvider) {
+      const profileRoute = resolveProfileRoute(options.activeProfileProvider)
+      if (
+        profileRoute.routeId === 'rapid-mlx' &&
+        (!hasExplicitBaseUrl ||
+          (options.activeProfileBaseUrl !== undefined &&
+            normalizeComparableBaseUrl(baseUrl) ===
+              normalizeComparableBaseUrl(options.activeProfileBaseUrl)))
+      ) {
+        return 'rapid-mlx'
+      }
     }
 
     if (!hasExplicitBaseUrl && options?.activeProfileProvider) {

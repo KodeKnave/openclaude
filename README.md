@@ -244,6 +244,22 @@ Results remain available as more history loads; changing the query or active
 filters clears the previous search. If a search fails, the picker shows an error
 and lets you retry the same query.
 
+### Background shells in print mode
+
+After `openclaude -p` (`--print`) finishes a turn, it waits up to 60 seconds
+for background shells to finish once input is closed, no commands are queued
+and no other background work is active. A new turn restarts the wait.
+When time runs out, OpenClaude stops the remaining shells and writes a notice
+to stderr.
+
+This also applies to shell commands started by `Monitor`. A notification
+that starts a new turn resets the wait. A quiet monitor can therefore stop
+after 60 seconds, even if the command is still running.
+
+Set `OPENCLAUDE_PRINT_BACKGROUND_SHELL_WAIT_MS` in milliseconds (default
+`60000`). Use `0` to stop the shells immediately or a negative value to wait
+indefinitely, for example when a long build must finish.
+
 ### Background sessions
 
 Run long non-interactive prompts detached from the current terminal:
@@ -345,7 +361,7 @@ again or exporting provider-specific environment variables.
 macOS / Linux:
 
 ```bash
-export CLAUDE_CODE_USE_OPENAI=1
+export OPENCLAUDE_USE_OPENAI=1
 export OPENAI_API_KEY=sk-your-key-here
 export OPENAI_MODEL=gpt-4o
 
@@ -355,7 +371,7 @@ openclaude
 Windows PowerShell:
 
 ```powershell
-$env:CLAUDE_CODE_USE_OPENAI="1"
+$env:OPENCLAUDE_USE_OPENAI="1"
 $env:OPENAI_API_KEY="sk-your-key-here"
 $env:OPENAI_MODEL="gpt-4o"
 
@@ -367,7 +383,7 @@ openclaude
 macOS / Linux:
 
 ```bash
-export CLAUDE_CODE_USE_OPENAI=1
+export OPENCLAUDE_USE_OPENAI=1
 export OPENAI_BASE_URL=http://localhost:11434/v1
 export OPENAI_MODEL=qwen2.5-coder:7b
 
@@ -377,7 +393,7 @@ openclaude
 Windows PowerShell:
 
 ```powershell
-$env:CLAUDE_CODE_USE_OPENAI="1"
+$env:OPENCLAUDE_USE_OPENAI="1"
 $env:OPENAI_BASE_URL="http://localhost:11434/v1"
 $env:OPENAI_MODEL="qwen2.5-coder:7b"
 
@@ -426,24 +442,29 @@ Advanced and source-build guides:
 | OrcaRouter | `/provider`, or `ORCAROUTER_API_KEY` with `--provider orcarouter` | OpenAI-compatible model routing gateway at `https://api.orcarouter.ai/v1`, defaults to `openai/gpt-5.5`, with `orcarouter/auto` smart routing and authenticated model discovery. Existing environment setups must replace `OPENAI_API_KEY` with `ORCAROUTER_API_KEY`, even when a custom authentication header supplies the request credential. Custom headers remain supported. |
 | Runcrate | `/provider` or `RUNCRATE_API_KEY` with `--provider runcrate` | OpenAI-compatible aggregating gateway at `https://api.runcrate.ai/v1`, defaults to `deepseek-ai/DeepSeek-V4.1-Flash`, with curated open models (DeepSeek, GLM, Qwen, GPT-OSS). Existing environment setups must replace `OPENAI_API_KEY` with `RUNCRATE_API_KEY`. Custom headers remain supported. |
 | Hicap | `/provider` or OpenAI-compatible env vars | Uses `api-key` auth, discovers models from unauthenticated `/models`, and supports Responses mode for `gpt-` models |
-| Requesty | `/provider` or OpenAI-compatible env vars | OpenAI-compatible gateway at `https://router.requesty.ai/v1` (regional: `https://router.eu.requesty.ai/v1`, `https://router.us.requesty.ai/v1`, `https://router.ap.requesty.ai/v1`); `/provider` and `--provider requesty` default to `openai/gpt-5-mini`, while raw env setup must set `CLAUDE_CODE_USE_OPENAI=1`, `OPENAI_BASE_URL`, and `OPENAI_MODEL`; accepts `REQUESTY_API_KEY` or `OPENAI_API_KEY` after the route is selected, but sends `REQUESTY_API_KEY` only to these four Requesty URLs (any other `OPENAI_BASE_URL` uses `OPENAI_API_KEY`), and discovers chat models from the public `/models` catalog |
+| Requesty | `/provider` or OpenAI-compatible env vars | OpenAI-compatible gateway at `https://router.requesty.ai/v1` (regional: `https://router.eu.requesty.ai/v1`, `https://router.us.requesty.ai/v1`, `https://router.ap.requesty.ai/v1`); `/provider` and `--provider requesty` default to `openai/gpt-5-mini`, while raw env setup must set `OPENCLAUDE_USE_OPENAI=1`, `OPENAI_BASE_URL`, and `OPENAI_MODEL`; accepts `REQUESTY_API_KEY` or `OPENAI_API_KEY` after the route is selected, but sends `REQUESTY_API_KEY` only to these four Requesty URLs (any other `OPENAI_BASE_URL` uses `OPENAI_API_KEY`), and discovers chat models from the public `/models` catalog |
+| Straitly | `/provider` or OpenAI-compatible env vars | OpenAI-compatible gateway at `https://api.straitly.ai/v1` providing access to more than 100 models; `/provider` and `--provider straitly` default to `deepseek/deepseek-v4-1-flash-1017`, while raw env setup must set `OPENCLAUDE_USE_OPENAI=1`, `OPENAI_BASE_URL`, and `OPENAI_MODEL`; accepts `STRAITLY_API_KEY` or `OPENAI_API_KEY` after the route is selected, sends `STRAITLY_API_KEY` only to `https://api.straitly.ai/v1` (any other `OPENAI_BASE_URL` uses `OPENAI_API_KEY`), and discovers chat models from the public `/models` catalog |
 | Fireworks AI | `/provider` or env vars | First-class provider with 276 curated models (DeepSeek, Qwen, Llama, Gemma, and more); uses `FIREWORKS_API_KEY` |
 | LongCat | `/provider` or env vars | Meituan LongCat OpenAI-compatible API at `https://api.longcat.chat/openai/v1`; uses `LONGCAT_API_KEY` and defaults to `LongCat-2.0` |
 | ClinePass | `/provider` or env vars | AI model gateway with usage limits (5hr, weekly, monthly); uses `CLINE_API_KEY` at `https://api.cline.bot/api/v1` |
 | Gemini | `/provider` or env vars | Supports API key only |
 | Gemini on Vertex AI | `--provider gemini-vertex` or env vars | Native Gemini requests with Google ADC or an access token; [setup](docs/advanced-setup.md#gemini-on-vertex-ai-native) |
 | GitHub Models | `/onboard-github` | Interactive onboarding with saved credentials |
-| Codex OAuth | `/provider` | Opens ChatGPT sign-in in your browser and stores Codex credentials securely |
+| ChatGPT plan | `/provider` → Add provider → OpenAI → ChatGPT plan, or `openclaude auth chatgpt-plan login` | Grant **Use your ChatGPT plan** in the local browser. List model IDs with `openclaude auth chatgpt-plan models`, then start `openclaude --provider chatgpt-plan --model <id>`. Uses the [public Responses API preview](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations). |
+| Codex OAuth | `/provider` | Signs in to the ChatGPT Codex backend and stores Codex credentials securely |
 | Codex | `/provider` | Uses existing Codex CLI auth, OpenClaude secure storage, or env credentials |
 | Twigpine OpenGateway | Startup default, `/provider`, or env vars | Smart gateway at `https://api.twigpine.com/v1`; requires an API key from https://twigpine.com/console/gateway/keys and routes Xiaomi MiMo and other partner models by `OPENAI_MODEL` |
 | OpenCode Zen | `/provider` or env vars | Pay-as-you-go AI gateway; uses `OPENCODE_API_KEY` via `https://opencode.ai/zen/v1`; shared key with OpenCode Go |
-| OpenCode Go | `/provider` or env vars | $10/mo subscription for open models (13 models); uses `OPENCODE_API_KEY` via `https://opencode.ai/zen/go/v1`; shared key with OpenCode Zen |
+| OpenCode Go | `/provider` or env vars | $10/mo subscription for open models; discovers the live catalog from `https://opencode.ai/zen/go/v1`; uses `OPENCODE_API_KEY`; shared key with OpenCode Zen |
 | Xiaomi MiMo | `/provider` or env vars | OpenAI-compatible API at `https://mimo.mi.com`; uses `MIMO_API_KEY` and defaults to `mimo-v2.5-pro` |
 | NEAR AI | `/provider` or env vars | Unified gateway (Claude, GPT, Gemini + TEE open models); uses `NEARAI_API_KEY` at `https://cloud-api.near.ai/v1` |
 | Cloudflare Workers AI | `/provider` or env vars | OpenAI-compatible API at `https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/v1`; uses `CLOUDFLARE_API_TOKEN`. Replace `<ACCOUNT_ID>` with your Cloudflare account id. |
 | Ollama | `/provider` or env vars | Local inference with no API key |
 | Atomic Chat | `/provider`, env vars, or `bun run dev:atomic-chat` | Local Model Provider; auto-detects loaded models |
+| Rapid-MLX | `/provider` or `--provider rapid-mlx` | Local Apple Silicon server at `http://localhost:8000/v1`; no API key; used only when explicitly selected (does not claim port 8000 from vLLM or other local servers) |
 | Bedrock / Vertex / Foundry | env vars | Anthropic-family cloud routes; Vertex is for Claude on Vertex AI, not arbitrary Model Garden models |
+
+ChatGPT plan sign-in is for local use. In `/provider`, choose a model after sign-in to save the plan as your active provider. Use **Disconnect ChatGPT plan** to sign out. OpenClaude stores one registration and its tokens in `chatgpt-plan.json` in your OpenClaude config directory (owner-only on Unix). Keep this file private. Running `openclaude auth chatgpt-plan logout` clears the local tokens and attempts to revoke the remote session. If OpenClaude cannot confirm revocation, check ChatGPT Settings and disconnect the app there if it is still connected. The host and client IDs remain for future sign-ins. If the refresh token expires or is revoked, run `openclaude auth chatgpt-plan login` again. Codex stays signed in.
 
 ## What Works
 
