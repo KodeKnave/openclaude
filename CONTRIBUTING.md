@@ -161,6 +161,9 @@ Dependency changes need a clear project benefit — fixing a bug, addressing a s
 - Avoid mixing unrelated cleanup into the same change.
 - Preserve existing repo patterns unless the change is intentionally refactoring them.
 - Add or update tests when the change affects behavior.
+- Put module tests under `test/` in the module's source directory. For example, test `src/utils/foo.ts` in `src/utils/test/foo.test.ts` and scripts in `scripts/test/`. Keep fixtures, snapshots and `__fixtures__/` with the tests that use them.
+  - Use `src/test/` for modules directly under `src/`, cross-cutting suites and shared helpers such as `envSnapshot.ts`.
+  - Keep the bin, build and SDK suites under `tests/bin/`, `tests/build/` and `tests/sdk/` at the repository root.
 - For vendor/integration catalog tests, cover each vendor with one table-driven test of its registry contract (route resolution, default base URL and model, credential env vars, catalog-to-descriptor linkage, and capability/limit values the runtime uses), plus a small number of behavioral tests such as model-discovery keep/drop parsing or availability windows. Do not copy full curated model lists or cache/refresh settings from vendor definitions into tests.
 - Test files share a process within each run or shard; restore `mock.module` registrations, environment variables, globals, and process state in `afterEach`/`afterAll`.
 - Git discovery honors `GIT_CEILING_DIRECTORIES` in both filesystem lookups and Git subprocesses. Use an explicit ceiling for temporary fixtures that must exclude enclosing repositories; a ceiling prevents ascent into that directory without excluding the starting working directory. Separate multiple absolute ceiling directories with the platform's path-list delimiter.
@@ -272,7 +275,7 @@ Keep `wrap-ansi` pinned to `9.0.2`. Version 10 expands tabs into spaces, and
 text to keep the original characters; with v10, a tab in a text input throws
 and exits the session. Only the Node runtime loads the npm package: under Bun,
 `src/ink/wrapAnsi.ts` uses `Bun.wrapAnsi`, so tests never exercise it.
-`src/ink/wrapAnsi.test.ts` asserts the npm package keeps tabs. Adapt the tab
+`src/ink/test/wrapAnsi.test.ts` asserts the npm package keeps tabs. Adapt the tab
 handling before upgrading past 9.x.
 
 Keep all direct dependencies and devDependencies pinned to exact versions in the
@@ -283,7 +286,7 @@ Schema validation uses Zod `4.6.7`, pinned exactly in the root development
 dependencies and in the root and website resolution overrides. Import
 `zod/v4` for application schemas, use native conversion through the shared
 `zodToJsonSchema` helper, and preserve validation messages and generated schema
-contracts. Follow [Schema validation](docs/schema-validation.md) for object
+contracts. Follow [Schema validation](docs/reference/schema-validation.md) for object
 strictness, defaults, error customization, dependency compatibility and SDK
 peer handling. Regenerate both lockfiles with `bun install` after changing
 the shared pin.
@@ -325,7 +328,7 @@ Keep `@sentry/node` pinned exactly to `11.9.0` and regenerate `bun.lock` with
 after trust is established. Keep default integrations and tracing disabled,
 set `attachStacktrace: false`, and explicitly disable `dataCollection` categories
 so only vetted messages are reported. Do not add automatic instrumentation or
-an OpenTelemetry provider to this path. Run `bun test src/utils/sentry.test.ts`
+an OpenTelemetry provider to this path. Run `bun test src/utils/test/sentry.test.ts`
 when updating the SDK or initialization. Its Node.js minimum is covered by the
 supported runtime; self-hosted Sentry requires 26.4.2 or later.
 
@@ -403,7 +406,7 @@ and global agents; effective bypass-list changes do the same. Proxy-agent
 constructor options configure the connection to the proxy. Supply target TLS
 options on the HTTPS request, using `getWebSocketTLSOptions()` where applicable;
 do not assume constructor `ca` options also trust the target inside a CONNECT
-tunnel. Run `bun test src/utils/proxy.connect.test.ts src/utils/proxy.test.ts`
+tunnel. Run `bun test src/utils/test/proxy.connect.test.ts src/utils/test/proxy.test.ts`
 when changing these paths to verify HTTPS CONNECT routing and `NO_PROXY`
 bypass with certificate validation enabled.
 
@@ -521,7 +524,7 @@ Add focused tests using the guarded runner (replace the example path):
 bun run test ./path/to/test-file.test.ts
 ```
 
-Include affected callers and integration paths, not only the edited file. Run `bun run test:conversation-arc` or `bun run test:context-efficiency` when changing those feature paths; their flags differ from the default unit pass. For provider changes, test the affected provider/model path as described above.
+Include affected callers and integration paths, not only the edited file. Run `bun run test:conversation-arc` or `bun run test:context-efficiency` when changing those feature paths, and `bun run test:feature-gates` when changing code behind the build flags it enables; their flags differ from the default unit pass. For provider changes, test the affected provider/model path as described above.
 
 Full local preflight for broad changes (use this **instead of** separately running `check:static` and the same unit tests):
 
@@ -592,7 +595,7 @@ Notes on the local preflight:
 - `bun run typecheck:fast` runs Bun's builtin type checker against `tsconfig.json` and is the CI typecheck. Its wrapper resolves the config relative to the script and runs from outside the repository because the package's `check` script shadows `bun check` inside the project. Use `bun run typecheck:fast` from the root or a subdirectory; from elsewhere, use `bun run --cwd /path/to/openclaude typecheck:fast`. `bun run typecheck:type-tests` also runs in CI and uses TypeScript for focused type assertions. Keep the `typescript` devDependency for these assertions, ESLint, and `@astrojs/check`.
 - PR Checks caches Bun package downloads using OS-scoped keys derived from `bun.lock` for root installs and `web/bun.lock` for web installs, with separate restore prefixes. Dependency installs still run with `--frozen-lockfile` on cache hits. Keep the relevant lockfile in sync with dependency changes and run the required local preflight regardless of cache status.
 - `bun run check` runs `check:static` (ESLint, the any-usage budget, smoke build, and deadcode checks), then the full unit pass (`test:full`) — do not run those separately, or you execute work twice.
-- `bun run test` runs test files in a shared process and requires Bun's completed JUnit report as well as a successful exit. `test:full` runs all eight native Bun shards serially to release memory between groups. Use `bun run scripts/run-tests.ts --shards=N --shard-index=K` with the same test flags to run only shard K of N. `test:full` then applies the same completion check to the conversation-arc pass and the context-efficiency pass with `HISTORY_SNIP` enabled. Every shard must produce a complete report; a failed shard does not prevent the remaining shards from running. A test that terminates the runner early fails the command, even if it exits with code zero. Each shard has a ten-minute deadline (override with `--shard-timeout-ms=<milliseconds>`), reports its start/end and elapsed time, and kills its process group on timeout or cancellation. A timeout stops the remaining shards and exits nonzero. On Linux, shard output is relayed from temporary regular files; diagnostics remain visible during execution. Temporary reports and logs are removed after the check. CI runs `check:static` in `smoke-and-tests`, runs the eight unit shards as parallel `unit-tests` jobs, and runs each dedicated feature pass once in `dedicated-tests`. Each unit shard builds the CLI before testing. CI caps these jobs at 15 minutes each and the other jobs at five minutes.
+- `bun run test` runs test files in a shared process and requires Bun's completed JUnit report as well as a successful exit. `test:full` runs all eight native Bun shards serially to release memory between groups. Use `bun run scripts/run-tests.ts --shards=N --shard-index=K` with the same test flags to run only shard K of N. `test:full` then applies the same completion check to the conversation-arc pass, the context-efficiency pass with `HISTORY_SNIP` enabled, and the feature-gate pass. Every shard must produce a complete report; a failed shard does not prevent the remaining shards from running. A test that terminates the runner early fails the command, even if it exits with code zero. Each shard has a ten-minute deadline (override with `--shard-timeout-ms=<milliseconds>`), reports its start/end and elapsed time, and kills its process group on timeout or cancellation. A timeout stops the remaining shards and exits nonzero. On Linux, shard output is relayed from temporary regular files; diagnostics remain visible during execution. Temporary reports and logs are removed after the check. CI runs `check:static` in `smoke-and-tests`, runs the eight unit shards as parallel `unit-tests` jobs, and runs each dedicated feature pass once in `dedicated-tests`. Each unit shard builds the CLI before testing. CI caps these jobs at 15 minutes each and the other jobs at five minutes.
 - Fetching upstream `main` by URL avoids assuming that a fork checkout's `origin` points at Twigpine/openclaude. `FETCH_HEAD` is the fetched upstream tip. The scan deliberately uses local `HEAD` so it includes commits that have not been pushed yet; CI uses the pushed PR head SHA after the push.
 - The web CI job runs on PRs that change `web/**`, root `package.json` or `bun.lock`, `.bun-version`, or `.github/workflows/pr-checks.yml`, and on every push to `main`. Contributors do not need to run the web suite locally for changes that cannot affect the site.
 - The full preflight covers the same command families as PR Checks, but focused local validation deliberately runs fewer tests. Neither reproduces CI exactly in one shell. When selected, CI runs static checks with Node 26 available for smoke checks, runs the unit shards and dedicated feature passes under Node 26, separately builds and checks launcher compatibility under Node 24.22.1 and 26, separately builds and launches under exact Node 24.22.1, and executes every job on a clean runner.
@@ -637,3 +640,18 @@ Maintainers may ask for:
 - docs updates for behavior changes
 
 That is normal and helps keep the project reviewable as it grows.
+
+### Issue comment moderation
+
+The [moderation workflow](.github/workflows/moderate-issue-comments.yml)
+automatically deletes new or edited issue comments that match common shell or
+PowerShell commands for downloading and running code. It posts an explanation
+without quoting the deleted text. The workflow skips pull requests and its own
+notices. It never runs commands from comments.
+
+The check skips Markdown tables and treats quoted arguments as data. It checks
+commands in inline code and fenced code blocks, but skips pasted table rows
+that start and end with a pipe (`|`), even inside a code block.
+
+Deletion is permanent. The check can miss unsafe commands or remove legitimate
+examples, including commands quoted in bug reports.

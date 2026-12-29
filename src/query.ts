@@ -1,4 +1,5 @@
 import { feature } from 'bun:bundle'
+import { getAgentContext } from './utils/agentContext.js'
 // biome-ignore-all assist/source/organizeImports: internal-only import markers must not be reordered
 import type {
   ToolResultBlockParam,
@@ -131,6 +132,12 @@ import { resolveNextFallbackProviderFromState } from './utils/providerFallback.j
 import { setActiveProviderProfile, getActiveProviderProfile } from './utils/providerProfiles.js'
 import { getPrimaryModel } from './utils/providerModels.js'
 import { recordContentReplacement } from './utils/sessionStorage.js'
+import { createChildAbortController } from './utils/abortController.js'
+import { takeManualDream } from './commands/dream/dream.js'
+import {
+  recordConsolidation,
+  tryAcquireDreamGuard,
+} from './services/autoDream/consolidationLock.js'
 import { handleStopHooks } from './query/stopHooks.js'
 import {
   createToolFailureLoopGuardState,
@@ -707,15 +714,6 @@ async function* queryLoop(
 > {
   const { getDoomLoopState } = await import('./utils/doomLoop.js')
 
-  // Start a new turn for multi-turn context tracking
-  if (
-    feature('MULTI_TURN_CONTEXT') &&
-    getGlobalConfig().knowledgeGraphEnabled
-  ) {
-    const { startNewTurn } = await import('./utils/multiTurnContext.js')
-    startNewTurn()
-  }
-
   // Immutable params — never reassigned during the query loop.
   const {
     systemPrompt,
@@ -829,10 +827,29 @@ async function* queryLoop(
     return { reason: 'max_turns', turnCount: state.turnCount }
   }
 
+  if (feature('CONVERSATION_ARC')) {
+    const { getRecalledMemoryAttachment } = await import(
+      './memdir/recallAttachment.js'
+    )
+    const recalled = await getRecalledMemoryAttachment(
+      state.messages,
+      state.toolUseContext,
+      querySource,
+    )
+    if (recalled) {
+      const message = createAttachmentMessage(recalled)
+      // Copy before yielding: callers may append yielded messages to the array
+      // they passed in, which would add this one twice.
+      state.messages = [...state.messages, message]
+      yield message
+    }
+  }
+
   // Fired once per user turn — the prompt is invariant across loop iterations,
   // so per-iteration firing would ask sideQuery the same question N times.
   // Consume point polls settledAt (never blocks). `using` disposes on all
   // generator exit paths — see MemoryPrefetch for dispose/telemetry semantics.
+  // Starts after recall so that it skips the memories recall just added.
   using pendingMemoryPrefetch = startRelevantMemoryPrefetch(
     state.messages,
     state.toolUseContext,
@@ -851,8 +868,28 @@ async function* queryLoop(
     })
   }
 
+  // SkillTool can expand /dream mid-query, including in subagents. Reserve
+  // the directory before processing its prompt and through continuations.
+  let dreamAt: number | undefined
+  await using dreamLocks = new AsyncDisposableStack()
+
   // eslint-disable-next-line no-constant-condition
   while (true) {
+    if (dreamAt === undefined) {
+      dreamAt = takeManualDream(state.messages)
+      if (dreamAt !== undefined) {
+        // Cancel this run on lock loss without aborting the SDK session.
+        const abortController = createChildAbortController(state.toolUseContext.abortController)
+        if (!dreamLocks.use(await tryAcquireDreamGuard(abortController))) {
+          yield createAssistantMessage({
+            content: 'Could not lock the memory directory for /dream. Try again after any active consolidation finishes.',
+          })
+          return { reason: 'completed' }
+        }
+        state.toolUseContext = { ...state.toolUseContext, abortController }
+      }
+    }
+
     // Destructure state at the top of each iteration. toolUseContext alone
     // is reassigned within an iteration (queryTracking, messages updates);
     // the rest are read-only between continue sites.
@@ -936,8 +973,13 @@ async function* queryLoop(
       getGlobalConfig().knowledgeGraphEnabled &&
       messagesForQuery.length > 0
     ) {
-      const { updateArcPhase } = await import('./utils/conversationArc.js')
-      await updateArcPhase([messagesForQuery[messagesForQuery.length - 1]])
+      // Attachments, such as recalled memories, follow the message they belong
+      // to and are not something the user or a tool said.
+      const latest = messagesForQuery.findLast(m => m.type !== 'attachment')
+      if (latest) {
+        const { updateArcPhase } = await import('./utils/conversationArc.js')
+        await updateArcPhase([latest])
+      }
     }
 
     let tracking = autoCompactTracking
@@ -1009,6 +1051,27 @@ async function* queryLoop(
       snipTokensFreed = snipResult.tokensFreed
       if (snipResult.boundaryMessage) {
         yield snipResult.boundaryMessage as Message
+        // A snip that actually rewrote messages invalidates the cached-MC
+        // bookkeeping: snipped tool_use ids remain registered (so they'd stay
+        // selectable for deletion), and pinnedEdits indices no longer map onto
+        // the new message layout (the API layer replays pinned cache_edits by
+        // message index). Reset cached-MC state so the next turn re-registers
+        // from the live history. Only main-thread queries own cachedMCState —
+        // forked agents (side_question, session_memory, agent:*) run in-process
+        // and share this module-level state, so their snips must not reset it.
+        // Prefix-match on 'repl_main_thread' (covers output-style variants
+        // 'repl_main_thread:<style>'); undefined means main-thread-only
+        // callers (/clear, /compact) which own cachedMCState.
+        const isMainThreadCompact =
+          !querySource || querySource.startsWith('repl_main_thread')
+        if (
+          feature('CACHED_MICROCOMPACT') &&
+          isMainThreadCompact &&
+          !getAgentContext()
+        ) {
+          const mcMod = await import('./services/compact/microCompact.js')
+          mcMod.resetMicrocompactState()
+        }
       }
       queryCheckpoint('query_snip_end')
     }
@@ -1056,16 +1119,11 @@ async function* queryLoop(
       messagesForQuery = collapseResult.messages
     }
 
-    // arcSummary must be a separate array element; concatenating it into a
-    // template string makes [...systemPrompt] spread chars, shredding the prompt.
-    let promptWithArc: readonly string[] = systemPrompt
-    if (feature('CONVERSATION_ARC')) {
-      const { appendArcToSystemPrompt } = await import('./utils/conversationArc.js')
-      promptWithArc = await appendArcToSystemPrompt(systemPrompt, messagesForQuery)
-    }
-
+    // Nothing that changes between requests may be added here: the system
+    // prompt precedes every message, so a change discards the whole cached
+    // conversation. Recalled memories are attachments for this reason.
     const fullSystemPrompt = asSystemPrompt(
-      appendSystemContext(asSystemPrompt(promptWithArc), systemContext),
+      appendSystemContext(systemPrompt, systemContext),
     )
 
     // Force compaction if memory pressure detected or message count exceeded.
@@ -1116,6 +1174,10 @@ async function* queryLoop(
       }
     }
 
+    // Provider limits and the routed model can change before we report the stop.
+    const unknownWindowAtHardCap =
+      tracking?.hardCapForced === true &&
+      hasUnknownContextWindow(toolUseContext.options.mainLoopModel)
     queryCheckpoint('query_autocompact_start')
     const {
       compactionResult,
@@ -1546,9 +1608,12 @@ async function* queryLoop(
         activeMessageLimit,
       )
     ) {
+      const content =
+        !compactionResult && unknownWindowAtHardCap
+          ? 'The conversation is over the active-message safety limit. Automatic compaction is unavailable because the context window for this model is unknown. OpenClaude stopped before sending the next provider request. Set the actual context window in modelLimits or OPENCLAUDE_OPENAI_CONTEXT_WINDOWS and retry, or run /compact manually.'
+          : 'The conversation is over the active-message safety limit, but automatic compaction could not reduce it before the next provider request. OpenClaude stopped before sending another oversized request. Run /compact, undo recent large tool output, or start a new session with /new.'
       yield createAssistantAPIErrorMessage({
-        content:
-          'The conversation is over the active-message safety limit, but automatic compaction could not reduce it before the next provider request. OpenClaude stopped before sending another oversized request. Run /compact, undo recent large tool output, or start a new session with /new.',
+        content,
         error: 'invalid_request',
       })
       return { reason: 'blocking_limit' }
@@ -2788,6 +2853,11 @@ async function* queryLoop(
         }
       }
 
+      // Only this exit has passed Stop hooks and all continuation checks.
+      // API errors also return "completed" above, without reaching here.
+      if (dreamAt !== undefined && !toolUseContext.abortController.signal.aborted) {
+        await recordConsolidation(dreamAt)
+      }
       recordPostAutocompactTurn()
       return { reason: 'completed' }
     }
@@ -2907,27 +2977,6 @@ async function* queryLoop(
     }
 
     queryCheckpoint('query_tool_execution_end')
-
-    // Track multi-turn context after tool execution
-    if (
-      feature('MULTI_TURN_CONTEXT') &&
-      getGlobalConfig().knowledgeGraphEnabled
-    ) {
-      const { addMessageToTurn, addToolCallToTurn } = await import(
-        './utils/multiTurnContext.js'
-      )
-      for (const assistantMessage of assistantMessages) {
-        addMessageToTurn(assistantMessage)
-      }
-      for (const toolUse of toolUseBlocks) {
-        addToolCallToTurn({
-          id: toolUse.id,
-          name: toolUse.name,
-          input: toolUse.input as Record<string, unknown>,
-          timestamp: Date.now(),
-        })
-      }
-    }
 
     // Update conversation arc phase
     if (

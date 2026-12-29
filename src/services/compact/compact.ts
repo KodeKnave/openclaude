@@ -42,6 +42,7 @@ import {
   getMcpInstructionsDeltaAttachment,
 } from '../../utils/attachments.js'
 import { getGlobalConfig, getMemoryPath } from '../../utils/config.js'
+import { getSessionProviderProfile } from '../../utils/providerProfiles.js'
 import { COMPACT_MAX_OUTPUT_TOKENS } from '../../utils/context.js'
 import { createChildAbortController } from '../../utils/abortController.js'
 import {
@@ -142,6 +143,24 @@ export const POST_COMPACT_MAX_TOKENS_PER_SKILL = 5_000
 export const POST_COMPACT_SKILLS_TOKEN_BUDGET = 25_000
 const MAX_COMPACT_STREAMING_RETRIES = 2
 const COMPACT_TIMEOUT_MS = 120_000
+
+/**
+ * Resolve the raw model name used for conversation compaction.
+ *
+ * Precedence: this session's provider profile `compactModel` wins
+ * over the global `compactModel`, which falls back to undefined (callers then
+ * use the main loop model). The profile-level setting exists because a
+ * profile's endpoint only serves its own model set — a global
+ * compactModel naming a model that endpoint does not serve makes every
+ * compaction call fail with a provider 400 (e.g. a local endpoint serving
+ * one model, or a gateway whose compactor differs from its chat models).
+ * For the same reason a saved profile that this session does not use is ignored.
+ */
+function resolveCompactModelOverride(): string | undefined {
+  return (
+    getSessionProviderProfile()?.compactModel ?? getGlobalConfig().compactModel
+  )
+}
 
 function requestCompactTimeoutAbort(controller: AbortController): void {
   requestAbort(controller, undefined, {
@@ -247,6 +266,26 @@ export const ERROR_MESSAGE_NOT_ENOUGH_MESSAGES =
   'Not enough messages to compact.'
 const MAX_PTL_RETRIES = 3
 const PTL_RETRY_MARKER = '[earlier conversation truncated for compaction retry]'
+
+/** The summary request itself did not fit in the model's context window. */
+function isSummaryOverflow(
+  response: AssistantMessage,
+  text: string | null,
+): boolean {
+  return (
+    response.apiError === 'context_overflow' ||
+    text?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE) === true
+  )
+}
+
+/**
+ * API errors arrive as assistant messages. Trust the flag as well as the text:
+ * many errors have their own wording, and accepting one as the summary would
+ * replace the whole conversation with it.
+ */
+function isSummaryApiError(response: AssistantMessage, text: string): boolean {
+  return response.isApiErrorMessage === true || startsWithApiErrorPrefix(text)
+}
 
 /**
  * Drops the oldest API-round groups from messages until tokenGap is covered.
@@ -472,8 +511,8 @@ export async function compactConversation(
     // (CCR/GHA/SDK) with cold GB cache and 3P providers where GB is disabled.
     // The GB flag is kept as a kill-switch.
     // streamCompactSummary() (below) follows the same gate; see also the
-    // provider-gate tests in src/services/compact/compact.test.ts.
-    const rawCompactModel = getGlobalConfig().compactModel
+    // provider-gate tests in src/services/compact/test/compact.test.ts.
+    const rawCompactModel = resolveCompactModelOverride()
     const compactModel =
       rawCompactModel !== undefined
         ? parseUserSpecifiedModel(rawCompactModel)
@@ -508,7 +547,7 @@ export async function compactConversation(
         cacheSafeParams: retryCacheSafeParams,
       })
       summary = getAssistantMessageText(summaryResponse)
-      if (!summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) break
+      if (!isSummaryOverflow(summaryResponse, summary)) break
 
       // CC-1180: compact request itself hit prompt-too-long. Truncate the
       // oldest API-round groups and retry rather than leaving the user stuck.
@@ -555,7 +594,7 @@ export async function compactConversation(
       throw new Error(
         `Failed to generate conversation summary - response did not contain valid text content`,
       )
-    } else if (startsWithApiErrorPrefix(summary)) {
+    } else if (isSummaryApiError(summaryResponse, summary)) {
       logEvent('tengu_compact_failed', {
         reason:
           'api_error' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -944,7 +983,7 @@ export async function partialCompactConversation(
         cacheSafeParams: retryCacheSafeParams,
       })
       summary = getAssistantMessageText(summaryResponse)
-      if (!summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) break
+      if (!isSummaryOverflow(summaryResponse, summary)) break
 
       ptlAttempts++
       const truncated =
@@ -981,7 +1020,7 @@ export async function partialCompactConversation(
       throw new Error(
         'Failed to generate conversation summary - response did not contain valid text content',
       )
-    } else if (startsWithApiErrorPrefix(summary)) {
+    } else if (isSummaryApiError(summaryResponse, summary)) {
       logEvent('tengu_partial_compact_failed', {
         reason:
           'api_error' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1246,7 +1285,7 @@ async function streamCompactSummary({
   // prompt cache; other 3P providers are incompatible and would send
   // Anthropic-only params that they reject. The shared predicate makes this
   // safe to call from 3P provider paths.
-  const rawCompactModel = getGlobalConfig().compactModel
+  const rawCompactModel = resolveCompactModelOverride()
   const compactModel =
     rawCompactModel !== undefined
       ? parseUserSpecifiedModel(rawCompactModel)

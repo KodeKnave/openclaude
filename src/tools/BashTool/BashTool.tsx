@@ -23,6 +23,7 @@ import { detectCodeIndexingFromCommand } from '../../utils/codeIndexing.js';
 import { isEnvTruthy } from '../../utils/envUtils.js';
 import { isENOENT, ShellError, toError } from '../../utils/errors.js';
 import { detectFileEncoding, detectLineEndings, getFileModificationTime, writeTextContent } from '../../utils/file.js';
+import { canRewriteLosslessly, LOSSY_REWRITE_ERROR } from '../../utils/fileRead.js';
 import { fileHistoryEnabled, fileHistoryTrackEdit } from '../../utils/fileHistory.js';
 import { truncate } from '../../utils/format.js';
 import { getFsImplementation } from '../../utils/fsOperations.js';
@@ -34,6 +35,7 @@ import { maybeRecordPluginHint } from '../../utils/plugins/hintRecommendation.js
 import { exec } from '../../utils/Shell.js';
 import type { ExecResult } from '../../utils/ShellCommand.js';
 import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js';
+import { redactShellOutput, redactShellOutputFile } from '../../utils/shellOutputRedaction.js';
 import { semanticBoolean } from '../../utils/semanticBoolean.js';
 import { semanticNumber } from '../../utils/semanticNumber.js';
 import { EndTruncatingAccumulator } from '../../utils/stringUtils.js';
@@ -41,6 +43,7 @@ import { getTaskOutputPath } from '../../utils/task/diskOutput.js';
 import { TaskOutput } from '../../utils/task/TaskOutput.js';
 import { isOutputLineTruncated } from '../../utils/terminal.js';
 import { buildLargeToolResultMessage, ensureToolResultsDir, generateFilePreview, generatePreview, getToolResultPath, PREVIEW_SIZE_BYTES, type PreviewStrategy } from '../../utils/toolResultStorage.js';
+import { FILE_UNEXPECTEDLY_MODIFIED_ERROR } from '../FileEditTool/constants.js';
 import { userFacingName as fileEditUserFacingName } from '../FileEditTool/UI.js';
 import { trackGitOperations } from '../shared/gitOperationTracking.js';
 import { bashToolHasPermission, commandHasAnyCd, matchWildcardPattern, permissionRuleExtractPrefix } from './bashPermissions.js';
@@ -52,7 +55,7 @@ import { parseSedEditCommand } from './sedEditParser.js';
 import { shouldUseSandbox, shouldUseSandboxForPresentation } from './shouldUseSandbox.js';
 import { BASH_TOOL_NAME } from './toolName.js';
 import { BackgroundHint, renderToolResultMessage, renderToolUseErrorMessage, renderToolUseMessage, renderToolUseProgressMessage, renderToolUseQueuedMessage } from './UI.js';
-import { buildImageToolResult, isImageOutput, resetCwdIfOutsideProject, resizeShellImageOutput, selectFailureOutput, stdErrAppendShellResetMessage, stripEmptyLines } from './utils.js';
+import { buildImageToolResult, formatShellOutput, isImageOutput, resetCwdIfOutsideProject, resizeShellImageOutput, selectFailureOutput, stdErrAppendShellResetMessage, stripEmptyLines } from './utils.js';
 const EOL = '\n';
 
 // Progress display constants
@@ -247,6 +250,7 @@ For commands that are harder to parse at a glance (piped commands, obscure flags
   _dangerouslyDisableSandboxApproved: z.boolean().optional().describe('Internal: user-approved sandbox override'),
   _simulatedSedEdit: z.object({
     filePath: z.string(),
+    originalContent: z.string(),
     newContent: z.string()
   }).optional().describe('Internal: pre-computed sed edit result from preview')
 }));
@@ -300,6 +304,7 @@ const outputSchema = lazySchema(() => z.object({
   backgroundedByUser: z.boolean().optional().describe('True if the user manually backgrounded the command with Ctrl+B'),
   assistantAutoBackgrounded: z.boolean().optional().describe('True if assistant-mode auto-backgrounded a long-running blocking command'),
   dangerouslyDisableSandbox: z.boolean().optional().describe('Flag to indicate if sandbox mode was overridden'),
+  exitCode: z.number().optional().describe('Exit code of the completed command'),
   returnCodeInterpretation: z.string().optional().describe('Semantic interpretation for non-error exit codes with special meaning'),
   noOutputExpected: z.boolean().optional().describe('Whether the command is expected to produce no output on success'),
   structuredContent: z.array(z.any()).optional().describe('Structured content blocks'),
@@ -380,6 +385,13 @@ export async function persistShellOutputFile(
         await copyFile(sourcePath, dest);
       }
     }
+    try {
+      await redactShellOutputFile(dest, truncated);
+    } catch (e) {
+      // Never leave an unredacted copy where the model is told to read it.
+      await unlink(dest).catch(() => {});
+      throw e;
+    }
     // `size` is the original (pre-cap) byte count, which the success path
     // reports as the output total. `truncated` tells the error path that the
     // saved file is capped at MAX_PERSISTED_SHELL_OUTPUT_SIZE so it does not
@@ -388,6 +400,8 @@ export async function persistShellOutputFile(
     const previewResult = await generateFilePreview(
       previewSourcePath,
       PREVIEW_SIZE_BYTES,
+      // A capped file is previewed from the unredacted source.
+      redactShellOutput,
     ).catch(error => {
       logError(toError(error));
       return undefined;
@@ -511,6 +525,8 @@ type SimulatedSedEditContext = Pick<ToolUseContext, 'readFileState' | 'updateFil
  */
 async function applySedEdit(simulatedEdit: {
   filePath: string;
+  /** What the preview was computed from, with LF line endings. */
+  originalContent: string;
   newContent: string;
 }, toolUseContext: SimulatedSedEditContext, parentMessage?: AssistantMessage): Promise<SimulatedSedEditResult> {
   const {
@@ -524,9 +540,11 @@ async function applySedEdit(simulatedEdit: {
   const encoding = detectFileEncoding(absoluteFilePath);
   let originalContent: string;
   try {
-    originalContent = await fs.readFile(absoluteFilePath, {
-      encoding
-    });
+    const bytes = await fs.readFileBytes(absoluteFilePath);
+    if (!canRewriteLosslessly(bytes, encoding)) {
+      throw new Error(LOSSY_REWRITE_ERROR);
+    }
+    originalContent = bytes.toString(encoding);
   } catch (e) {
     if (isENOENT(e)) {
       return {
@@ -543,6 +561,15 @@ async function applySedEdit(simulatedEdit: {
   // Track file history before making changes (for undo support)
   if (fileHistoryEnabled() && parentMessage) {
     await fileHistoryTrackEdit(toolUseContext.updateFileHistoryState, absoluteFilePath, parentMessage.uuid);
+  }
+
+  // newContent replaces the whole file, so the file must still hold what the
+  // preview was computed from. No awaits between this check and the write.
+  const currentContent = fs.readFileSync(absoluteFilePath, {
+    encoding
+  });
+  if (currentContent.replaceAll('\r\n', '\n') !== simulatedEdit.originalContent) {
+    throw new Error(FILE_UNEXPECTEDLY_MODIFIED_ERROR);
   }
 
   // Detect line endings and write new content
@@ -707,6 +734,8 @@ export const BashTool = buildTool({
   },
   mapToolResultToToolResultBlockParam({
     interrupted,
+    exitCode,
+    returnCodeInterpretation,
     stdout,
     stderr,
     isImage,
@@ -766,6 +795,7 @@ export const BashTool = buildTool({
         truncated: persistedOutputTruncated
       });
     }
+    const output = formatShellOutput(processedStdout, exitCode, returnCodeInterpretation, persistedOutputPath);
     let errorMessage = normalizedStderr.trim();
     if (interrupted) {
       if (normalizedStderr) errorMessage += EOL;
@@ -785,7 +815,7 @@ export const BashTool = buildTool({
     return {
       tool_use_id: toolUseID,
       type: 'tool_result',
-      content: [processedStdout, errorMessage, backgroundInfo].filter(Boolean).join('\n'),
+      content: [output, errorMessage, backgroundInfo].filter(Boolean).join('\n'),
       is_error: interrupted
     };
   },
@@ -929,7 +959,7 @@ export const BashTool = buildTool({
           outputWithSbFailures,
           input.command,
         );
-        let errorStdout = errorExtraction.stripped;
+        let errorStdout = redactShellOutput(errorExtraction.stripped);
         if (isMainThread) {
           for (const hint of errorExtraction.hints) {
             maybeRecordPluginHint(hint);
@@ -965,7 +995,7 @@ export const BashTool = buildTool({
             );
           }
         }
-        throw new ShellError(errorStdout, result.stderr || '', result.code, result.interrupted, {
+        throw new ShellError(errorStdout, redactShellOutput(result.stderr || ''), result.code, result.interrupted, {
           abortReason: result.abortReason,
           abortMessage: result.abortMessage,
           isAbort: result.isAbort
@@ -1055,6 +1085,7 @@ export const BashTool = buildTool({
       }
     }
     let isImage = isImageOutput(strippedStdout);
+    if (!isImage) strippedStdout = redactShellOutput(strippedStdout);
 
     // Cap image dimensions + size if present (CC-304 — see
     // resizeShellImageOutput). Scope the decoded buffer so it can be reclaimed
@@ -1070,6 +1101,7 @@ export const BashTool = buildTool({
         // accurate — mapToolResultToToolResultBlockParam's defensive
         // fallthrough will send text, not an image block.
         isImage = false;
+        compressedStdout = redactShellOutput(strippedStdout);
       }
     }
     const data: Out = {
@@ -1080,6 +1112,7 @@ export const BashTool = buildTool({
       abortReason: result.abortReason,
       abortMessage: result.abortMessage,
       isImage,
+      exitCode: wasInterrupted || result.isAbort || result.backgroundTaskId ? undefined : result.code,
       returnCodeInterpretation: interpretationResult?.message,
       noOutputExpected: isSilentBashCommand(input.command),
       backgroundTaskId: result.backgroundTaskId,

@@ -7,6 +7,11 @@ import {
   resolveOpenAIShimRuntimeContext,
 } from '../../../integrations/runtimeMetadata.js'
 import { isVeniceBaseUrl } from '../../../integrations/routeMetadata.js'
+import {
+  isOpenRouterClaudeModel,
+  requestsPromptCaching,
+} from '../../../integrations/openrouterPromptCaching.js'
+import { getSessionId } from '../../../bootstrap/state.js'
 import { compressToolHistory } from '../compressToolHistory.js'
 import {
   convertAnthropicMessagesToResponsesInput,
@@ -23,6 +28,10 @@ import {
   modelRequiresResponsesApi,
   resolveProviderRequest,
 } from '../providerConfig.js'
+import {
+  isDefaultOrDirectOpenAIBaseUrl,
+  GPT_6_LUNA_MODEL,
+} from '../../../utils/model/openaiDefaults.js'
 import { stableStringifyJson } from '../../../utils/stableStringify.js'
 import {
   hasCerebrasApiHost,
@@ -201,11 +210,17 @@ export function prepareOpenAIRequest({
     runtimeShimContext.routeId,
     request.baseUrl,
   )
+  const useOpenRouterPromptCache =
+    effectiveTransport === 'chat_completions' &&
+    isOpenRouterClaudeModel(request.baseUrl, request.resolvedModel) &&
+    requestsPromptCaching(params)
   const compressedMessages =
     effectiveTransport === 'chat_completions' ||
     effectiveTransport === 'responses' ||
     effectiveTransport === 'responses_compat'
-      ? fastPath.skipToolHistoryCompression || skipCompressionForPrefixCache
+      ? fastPath.skipToolHistoryCompression ||
+        skipCompressionForPrefixCache ||
+        useOpenRouterPromptCache
         ? rawMessages
         : compressToolHistory(rawMessages, runtimeModel, {
           textBlockSeparator:
@@ -237,15 +252,16 @@ export function prepareOpenAIRequest({
     baseUrl: request.baseUrl,
     processEnv: requestProcessEnv,
   })
-  const suppressReasoningForForcedChat =
+  const suppressReasoningWithTools =
     effectiveTransport === 'chat_completions' &&
     Array.isArray(params.tools) &&
     params.tools.length > 0 &&
-    modelRequiresResponsesApi(request.resolvedModel) &&
-    baseUrlSupportsResponsesAutoRoute(request.baseUrl, requestProcessEnv)
+    (shimConfig.suppressReasoningWithChatTools ||
+      (modelRequiresResponsesApi(request.resolvedModel) &&
+        baseUrlSupportsResponsesAutoRoute(request.baseUrl, requestProcessEnv)))
   const reasoningRequestPlan = resolveOpenAIShimReasoningRequestPlan({
     model: runtimeModel,
-    requestedEffort: suppressReasoningForForcedChat
+    requestedEffort: suppressReasoningWithTools
       ? undefined
       : request.reasoning?.effort,
     requestThinkingType:
@@ -289,6 +305,15 @@ export function prepareOpenAIRequest({
   }
   if (params.stream) {
     body.stream_options = { include_usage: true }
+  }
+  if (useOpenRouterPromptCache) {
+    // OpenRouter places the breakpoint on the last cacheable block, so it moves
+    // forward with the conversation. session_id asks OpenRouter to prefer the
+    // upstream provider that already holds the cache.
+    // Forks (skipCacheWrite) use the same field: they pay the write premium on
+    // their short tail, but without it they would not read the shared prefix.
+    body.cache_control = { type: 'ephemeral' }
+    body.session_id = getSessionId()
   }
 
   const isGithub = isGithubModelsMode()
@@ -390,6 +415,12 @@ export function prepareOpenAIRequest({
     }>, { skipStrict: fastPath.skipStrictTools })
     if (converted.length > 0) {
       body.tools = converted
+      // GPT-6 Luna only supports Chat Completions function calling without reasoning.
+      if (
+        effectiveTransport === 'chat_completions' &&
+        request.resolvedModel === GPT_6_LUNA_MODEL &&
+        isDefaultOrDirectOpenAIBaseUrl(request.baseUrl)
+      ) body.reasoning_effort = 'none'
       if (
         effectiveTransport === 'chat_completions' &&
         params.stream &&

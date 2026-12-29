@@ -11,6 +11,7 @@ import { applyChildProcessHeapOptions } from './applyChildProcessHeapOptions.js'
 import {
   argsBeforeModelOwningSubcommand,
   findRootCommandPathIndex,
+  hasRootBooleanFlag,
   parseRootOptionValue,
 } from '../utils/printFlag.js'
 
@@ -73,6 +74,7 @@ const SKILLS_LEADING_BOOLEAN_FLAGS = new Set([
   '--no-session-persistence',
   '--replay-user-messages',
   '--strict-mcp-config',
+  '--trust-workspace',
   '--verbose',
 ])
 
@@ -371,6 +373,22 @@ export async function main(
     return;
   }
 
+  // Explicit headless/CI trust opt-in must run before fast paths and
+  // subcommand dispatch (for example `skills list` and `mcp list`) so the
+  // requested trust record is always persisted. Help/version output must not
+  // write trust state.
+  if (hasRootBooleanFlag(args, '--trust-workspace')) {
+    const informational = ['-h', '--help', '-v', '--version', '-V'].some(
+      flag => hasRootBooleanFlag(args, flag),
+    )
+    if (!informational) {
+      const { enableConfigs, recordWorkspaceTrustForCurrentWorkspace } =
+        await importers.config()
+      enableConfigs()
+      recordWorkspaceTrustForCurrentWorkspace()
+    }
+  }
+
   // Fast-path for `openclaude wait`: recognized even when BG_SESSIONS is
   // disabled, so the CLI returns `unsupported` instead of interpreting
   // `wait` as prompt text.
@@ -661,9 +679,27 @@ export async function main(
 
   // Print the gradient startup screen before the Ink UI loads. Plain CLI
   // management subcommands should stay script-friendly and avoid the banner.
+  // First-run onboarding shows the logo as a welcome banner, without provider
+  // details until onboarding is complete — but only when onboarding will
+  // actually run. Demo mode skips onboarding, so it keeps the full banner.
   if (args[0] !== 'skills') {
+    const { getGlobalConfig } = await importers.config()
+    const config = getGlobalConfig()
     const { printStartupScreen } = await importers.startupScreen()
-    printStartupScreen(earlyModelFlag)
+    // Match showSetupScreens' onboarding gate (getRequiredSetupScreens):
+    // onboarding runs when the theme is unset or onboarding was never
+    // completed. The old check omitted the theme case, so a user with
+    // hasCompletedOnboarding=true but no theme got logo-only output even
+    // though setup still ran.
+    const onboardingWillRun =
+      !process.env.IS_DEMO &&
+      process.env.NODE_ENV !== 'test' &&
+      (!config.theme || !config.hasCompletedOnboarding)
+    if (onboardingWillRun) {
+      printStartupScreen(earlyModelFlag, { logoOnly: true })
+    } else {
+      printStartupScreen(earlyModelFlag)
+    }
   }
 
   // For all other paths, load the startup profiler

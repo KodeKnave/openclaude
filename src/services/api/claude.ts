@@ -43,6 +43,7 @@ import {
   type Tools,
   toolMatchesName,
 } from '../../Tool.js'
+import { isOpenRouterClaudeModel } from '../../integrations/openrouterPromptCaching.js'
 import type { AgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
 import {
   type ConnectorTextBlock,
@@ -95,6 +96,7 @@ import {
   stripAdvisorBlocks,
   stripCallerFieldFromAssistantMessage,
   stripToolReferenceBlocksFromUserMessage,
+  stripUnsignedThinkingBlocks,
 } from '../../utils/messages.js'
 import {
   getDefaultOpusModel,
@@ -239,10 +241,11 @@ import {
   logEvent,
 } from '../analytics/index.js'
 import {
-  consumePendingCacheEdits,
+  consumePendingCacheEditsWithGeneration,
   getPinnedCacheEdits,
   markToolsSentToAPIState,
   pinCacheEdits,
+  mergePendingCacheEdits,
 } from '../compact/microCompact.js'
 import { getInitializationStatus } from '../lsp/manager.js'
 import { isToolFromMcpServer } from '../mcp/utils.js'
@@ -357,7 +360,10 @@ export function getExtraBodyParams(betaHeaders?: string[]): JsonObject {
   return result
 }
 
-export function getPromptCachingEnabled(model: string): boolean {
+export function getPromptCachingEnabled(
+  model: string,
+  providerOverride?: Options['providerOverride'],
+): boolean {
   // Prompt caching is an Anthropic-specific feature. Third-party providers
   // do not understand cache_control blocks and strict backends (e.g. Azure
   // Foundry) reject or flag requests that contain them.
@@ -365,36 +371,59 @@ export function getPromptCachingEnabled(model: string): boolean {
   // Exception: when the GitHub provider is configured in native Anthropic API
   // mode (OPENCLAUDE_GITHUB_ANTHROPIC_API=1), requests are sent in Anthropic
   // format, so cache_control blocks are supported.
+  //
+  // Exception: Claude models on OpenRouter. The OpenAI shim translates the
+  // markers into OpenRouter's own cache_control field.
   const provider = getAPIProvider()
   const isNativeGithub = isGithubNativeAnthropicMode(model)
+  const isOpenRouterClaude = providerOverride
+    ? isOpenRouterClaudeModel(providerOverride.baseURL, providerOverride.model)
+    : provider === 'openai' &&
+      isOpenRouterClaudeModel(
+        process.env.OPENAI_BASE_URL || process.env.OPENAI_API_BASE,
+        model,
+      )
   if (
     (provider !== 'firstParty' || !isFirstPartyAnthropicBaseUrl()) &&
     provider !== 'bedrock' &&
     provider !== 'vertex' &&
-    !isNativeGithub
+    !isNativeGithub &&
+    !isOpenRouterClaude
   ) {
     return false
   }
 
+  // The opt-outs apply to the model that is actually sent. On OpenRouter they
+  // match the family in the model ID, because the per-family defaults may use
+  // another ID format or all resolve to OPENAI_MODEL.
+  const effectiveModel = providerOverride?.model ?? model
+  const isFamily = (family: string, getDefaultModel: () => string) =>
+    isOpenRouterClaude
+      ? effectiveModel.toLowerCase().includes(family)
+      : effectiveModel === getDefaultModel()
+
   // Global disable takes precedence
   if (isEnvTruthy(process.env.DISABLE_PROMPT_CACHING)) return false
 
-  // Check if we should disable for small/fast model
-  if (isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_HAIKU)) {
-    const smallFastModel = getSmallFastModel()
-    if (model === smallFastModel) return false
+  if (
+    isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_HAIKU) &&
+    isFamily('haiku', getSmallFastModel)
+  ) {
+    return false
   }
 
-  // Check if we should disable for default Sonnet
-  if (isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_SONNET)) {
-    const defaultSonnet = getDefaultSonnetModel()
-    if (model === defaultSonnet) return false
+  if (
+    isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_SONNET) &&
+    isFamily('sonnet', getDefaultSonnetModel)
+  ) {
+    return false
   }
 
-  // Check if we should disable for default Opus
-  if (isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_OPUS)) {
-    const defaultOpus = getDefaultOpusModel()
-    if (model === defaultOpus) return false
+  if (
+    isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_OPUS) &&
+    isFamily('opus', getDefaultOpusModel)
+  ) {
+    return false
   }
 
   return true
@@ -435,6 +464,16 @@ export function getCacheControl({
  * The allowlist is cached in STATE for session stability — prevents mixed
  * TTLs when GrowthBook's disk cache updates mid-request.
  */
+// Prefix-match because promptCategory.ts sets the querySource to
+// 'repl_main_thread:outputStyle:<style>' when a non-default output style is
+// active. Cached MC's main-thread check (isMainThreadSource in
+// services/compact/microCompact.ts) prefix-matches; the cache-editing gates
+// must match so output-style sessions aren't queued for deletion but then
+// silently excluded from the beta header.
+function isMainThreadQuerySource(querySource?: QuerySource): boolean {
+  return !querySource || querySource.startsWith('repl_main_thread')
+}
+
 function should1hCacheTTL(querySource?: QuerySource): boolean {
   // 3P Bedrock users get 1h TTL when opted in via env var — they manage their own billing
   // No GrowthBook gating needed since 3P users don't have GrowthBook configured
@@ -1165,6 +1204,23 @@ export function shouldCompressNativeToolHistory(options: {
   )
 }
 
+/**
+ * Whether the request goes to an endpoint that verifies thinking signatures.
+ * Custom ANTHROPIC_BASE_URL endpoints and shim-routed requests are excluded:
+ * some of them need their own unsigned reasoning echoed back.
+ */
+function requiresSignedThinking(options: Options): boolean {
+  if (options.providerOverride) return false
+  const provider = getAPIProvider()
+  return (
+    (provider === 'firstParty' && isFirstPartyAnthropicBaseUrl()) ||
+    provider === 'bedrock' ||
+    provider === 'vertex' ||
+    provider === 'foundry' ||
+    isGithubNativeAnthropicMode(options.model)
+  )
+}
+
 async function* queryModel(
   messages: Message[],
   systemPrompt: SystemPrompt,
@@ -1355,17 +1411,55 @@ async function* queryModel(
   // internal-only CACHE_EDITING_BETA_HEADER constant.
   let cachedMCEnabled = false
   let cacheEditingBetaHeader = ''
+  let isCachedMCEnabledFn: (() => boolean) | null = null
   if (feature('CACHED_MICROCOMPACT')) {
     const {
       isCachedMicrocompactEnabled,
       isModelSupportedForCacheEditing,
       getCachedMCConfig,
+      isCacheEditingTransportEnabled,
+      isPromptCachingActive,
     } = await import('../compact/cachedMicrocompact.js')
+    isCachedMCEnabledFn = isCachedMicrocompactEnabled
     const betas = await import('src/constants/betas.js')
     cacheEditingBetaHeader = betas.CACHE_EDITING_BETA_HEADER
     const featureEnabled = isCachedMicrocompactEnabled()
     const modelSupported = isModelSupportedForCacheEditing(options.model)
-    cachedMCEnabled = featureEnabled && modelSupported
+    // Cache-editing deletions only make sense when the cache they reference is
+    // warm. Gate on the shared transport (first-party + base-URL) and
+    // prompt-caching-active predicates so a subagent/side-question/forked
+    // query — or a session with prompt caching disabled — never consumes or
+    // advances cachedMCState. Without this, a non-first-party request would
+    // steal the main thread's pending deletions and mark unsent tool results
+    // as sent.
+    const transportEnabled = isCacheEditingTransportEnabled()
+    const promptCachingActive =
+      isPromptCachingActive(options.model) && options.enablePromptCaching !== false
+    cachedMCEnabled =
+      featureEnabled &&
+      modelSupported &&
+      transportEnabled &&
+      promptCachingActive &&
+      // Only the main conversation owns cachedMCState. A subagent/side-question/
+      // forked query must not consume or advance the main thread's pending
+      // deletions — consuming them here would mark their refs deleted while the
+      // send/pin gates below refuse to actually send them, permanently losing
+      // those deletions. Background sessions (Ctrl+B) share the
+      // repl_main_thread querySource but run inside an agent context; they are
+      // independent conversation chains and must not consume/advance the
+      // foreground shared state either (same exclusion as the request-ID
+      // tracking below).
+      isMainThreadQuerySource(options.querySource) &&
+      !getAgentContext() &&
+      // A per-agent providerOverride routes this request through the
+      // OpenAI-compatible shim, not the first-party Anthropic transport.
+      // The ambient provider/base-URL checks above describe the process-
+      // wide route, so a shim-routed request can otherwise satisfy this
+      // gate, consume the foreground pending edits, and pass cache_edits
+      // /the beta header to a transport that cannot apply them. Exclude
+      // shim-routed requests here so they neither consume nor advance
+      // shared cachedMCState.
+      !options.providerOverride
     const config = getCachedMCConfig()
     logForDebugging(
       `Cached MC gate: enabled=${featureEnabled} modelSupported=${modelSupported} model=${options.model} supportedModels=${jsonStringify((config as Record<string, unknown> | null)?.supportedModels)}`,
@@ -1648,7 +1742,7 @@ async function* queryModel(
       cachedMCEnabled &&
       getAPIProvider() === 'firstParty' &&
       isFirstPartyAnthropicBaseUrl() &&
-      options.querySource === 'repl_main_thread'
+      isMainThreadQuerySource(options.querySource)
     ) {
       cacheEditingHeaderLatched = true
       setCacheEditingHeaderLatched(true)
@@ -1716,8 +1810,17 @@ async function* queryModel(
   // Consume pending cache edits ONCE before paramsFromContext is defined.
   // paramsFromContext is called multiple times (logging, retries), so consuming
   // inside it would cause the first call to steal edits from subsequent calls.
-  const consumedCacheEdits = cachedMCEnabled ? consumePendingCacheEdits() : null
-  const consumedPinnedEdits = cachedMCEnabled ? getPinnedCacheEdits() : []
+  // Recheck the opt-in right before consuming: the user can disable the
+  // feature mid-request (config watcher flips cachedMicrocompactEnabled during
+  // the toolSchemas await above). If disabled, leave queued edits untouched
+  // so a later request can still consume them.
+  const cachedMCStillEnabled = cachedMCEnabled && isCachedMCEnabledFn ? isCachedMCEnabledFn() : false
+  const consumedWithGen = cachedMCStillEnabled
+    ? consumePendingCacheEditsWithGeneration()
+    : null
+  const consumedCacheEdits = consumedWithGen?.block ?? null
+  const consumedCacheEditsGeneration = consumedWithGen?.generation ?? 0
+  const consumedPinnedEdits = cachedMCStillEnabled ? getPinnedCacheEdits() : []
 
   // Capture the betas sent in the last API request, including the ones that
   // were dynamically added, so we can log and send it to telemetry.
@@ -1819,8 +1922,11 @@ async function* queryModel(
       clearAllThinking: thinkingClearLatched,
     })
 
+    // Callers can opt a request out of caching, but not past the user's opt-outs
+    // or onto a provider that does not support it.
     const enablePromptCaching =
-      options.enablePromptCaching ?? getPromptCachingEnabled(retryContext.model)
+      options.enablePromptCaching !== false &&
+      getPromptCachingEnabled(retryContext.model, options.providerOverride)
     const attributionPolicy = resolveCurrentAnthropicAttributionPolicy({
       attributionEnabled,
       providerOverride: options.providerOverride,
@@ -1900,19 +2006,30 @@ async function* queryModel(
       }
     }
 
-    // Cache editing beta: header is latched session-stable; useCachedMC
-    // (controls cache_edits body behavior) stays live so edits stop when
-    // the feature disables but the header doesn't flip.
+    // The beta header stays latched, but new and pinned edits need the same
+    // prompt-caching decision as the cache_reference tags on this attempt.
     const useCachedMC =
-      cachedMCEnabled &&
+      enablePromptCaching &&
+      cachedMCStillEnabled &&
+      isCachedMCEnabledFn?.() === true &&
       getAPIProvider() === 'firstParty' &&
       isFirstPartyAnthropicBaseUrl() &&
-      options.querySource === 'repl_main_thread'
+      isMainThreadQuerySource(options.querySource)
+    // Either opt-out can change during preparation or retry backoff. Keep
+    // consumed deletions queued for the next eligible request.
+    if (!useCachedMC) {
+      mergePendingCacheEdits(consumedCacheEdits, consumedCacheEditsGeneration)
+    }
     if (
       cacheEditingHeaderLatched &&
       getAPIProvider() === 'firstParty' &&
       isFirstPartyAnthropicBaseUrl() &&
-      options.querySource === 'repl_main_thread' &&
+      isMainThreadQuerySource(options.querySource) &&
+      // Background sessions (Ctrl+B) share the repl_main_thread querySource
+      // but run inside an agent context. The body gate (cachedMCEnabled)
+      // excludes them, so sending the beta header for a background request
+      // would advertise cache editing while no cache_edits body is sent.
+      !getAgentContext() &&
       !betasParams.includes(cacheEditingBetaHeader)
     ) {
       betasParams.push(cacheEditingBetaHeader)
@@ -1933,6 +2050,7 @@ async function* queryModel(
         : (options.temperatureOverride ?? 1)
 
     lastRequestBetas = betasParams
+    dispatchedTaggedToolIds = new Set()
 
     return {
       model: normalizeModelStringForAPI(providerRequestModel),
@@ -1944,7 +2062,9 @@ async function* queryModel(
       // producing a different system prompt on each request and breaking cache.
       system,
       messages: addCacheBreakpoints(
-        messagesForAPI,
+        requiresSignedThinking(options)
+          ? stripUnsignedThinkingBlocks(messagesForAPI)
+          : messagesForAPI,
         enablePromptCaching,
         options.querySource,
         useCachedMC,
@@ -1954,6 +2074,7 @@ async function* queryModel(
         consumedCacheEdits as CachedMCEditsBlock | null,
         consumedPinnedEdits as CachedMCPinnedEdits[],
         options.skipCacheWrite,
+        dispatchedTaggedToolIds,
       ),
       tools: allTools,
       tool_choice: options.toolChoice,
@@ -1994,6 +2115,19 @@ async function* queryModel(
   let isFastModeRequest = isFastMode // Keep separate state as it may change if falling back
   let isAdvisorInProgress = false
   let apiQueryLogged = false
+  // Set when a request is actually created (after the dispatch gate passes).
+  // Used to decide whether consumed cache edits must be restored when the
+  // request fails before dispatch: if no request was created, the consumed
+  // deletions never reached the API and must go back to the pending queue.
+  let dispatchAttempted = false
+  // Tool ids whose tool_result block received a cache_reference tag in the
+  // dispatched payload. Only these are eligible for cached-MC deletion —
+  // tool results in the marker message never get tagged, so they must not be
+  // marked sent/deletable. Populated by addCacheBreakpoints during request
+  // construction and consumed by markToolsSentToAPIState after the response.
+  // Reset on every request build so retries and non-streaming fallbacks
+  // reflect only the latest payload.
+  let dispatchedTaggedToolIds: Set<string> = new Set()
 
   try {
     const apiProvider = getAPIProvider()
@@ -2034,11 +2168,18 @@ async function* queryModel(
         // it to atomically reserve a shared foreground/background turn only
         // after every asynchronous provider-preparation step has completed.
         if (options.onProviderRequestStart?.() === false) {
+          // Dispatch rejected before the request went out: the consumed edits
+          // were never inserted or pinned, so merge them back into the pending
+          // queue for a later request. deletedRefs already excludes them from
+          // re-selection, so without the merge the reclamation is lost until
+          // the next reset.
+          mergePendingCacheEdits(consumedCacheEdits, consumedCacheEditsGeneration)
           return null
         }
 
         // Everything below is synchronous until the SDK request is created,
         // so ownership cannot change between this request build and dispatch.
+        dispatchAttempted = true
         const params = paramsFromContext(context)
         captureAPIRequest(params, options.querySource) // Capture for bug reports
         maxOutputTokens = params.max_tokens
@@ -2167,7 +2308,9 @@ async function* queryModel(
     const streamWatchdogEnabled =
       !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_STREAM_WATCHDOG) &&
       !isEnvDefinedFalsy(process.env.OPENCLAUDE_ENABLE_STREAM_WATCHDOG)
-    const STREAM_IDLE_TIMEOUT_MS = getStreamIdleTimeoutMs()
+    const STREAM_IDLE_TIMEOUT_MS = getStreamIdleTimeoutMs(
+      (streamResponse as unknown as Response | undefined)?.url,
+    )
     const STREAM_IDLE_WARNING_MS = STREAM_IDLE_TIMEOUT_MS / 2
     let streamIdleAborted = false
     let streamSettlementCausalEventId: string | undefined
@@ -3067,6 +3210,12 @@ async function* queryModel(
         )
 
         if (result === null) {
+          // Dispatch rejected before the request went out on the fallback
+          // attempt: merge consumed edits back so reclamation isn't lost
+          // until the next reset. Symmetric with the streaming prep path.
+          if (consumedCacheEdits) {
+            mergePendingCacheEdits(consumedCacheEdits, consumedCacheEditsGeneration)
+          }
           traceFallbackSettlement('superseded', fallbackStartedEventId)
           return
         }
@@ -3124,6 +3273,16 @@ async function* queryModel(
       )
     ) {
       return
+    }
+
+    // Preparation failed before any request was created (image prep, client
+    // creation, or a retry-setup throw): the consumed deletions never reached
+    // the API, so restore them to the pending queue — before the abort exits,
+    // otherwise an abort during image prep would lose the reclamation. The
+    // restore stays generation-aware: a reset between consumption and restore
+    // rejects the stale block.
+    if (!dispatchAttempted && consumedCacheEdits) {
+      mergePendingCacheEdits(consumedCacheEdits, consumedCacheEditsGeneration)
     }
 
     if (signal.aborted) {
@@ -3224,6 +3383,12 @@ async function* queryModel(
         )
 
         if (result === null) {
+          // Dispatch rejected before the request went out on the fallback
+          // attempt: merge consumed edits back so reclamation isn't lost
+          // until the next reset. Symmetric with the streaming prep path.
+          if (consumedCacheEdits) {
+            mergePendingCacheEdits(consumedCacheEdits, consumedCacheEditsGeneration)
+          }
           traceFallbackSettlement('superseded', fallbackStartedEventId)
           return
         }
@@ -3398,7 +3563,7 @@ async function* queryModel(
     if (fallbackMessage) {
       const fallbackUsage = fallbackMessage.message.usage
       usage = updateUsage(EMPTY_USAGE, fallbackUsage)
-      stopReason = fallbackMessage.message.stop_reason
+      stopReason = fallbackMessage.message.stop_reason ?? null
       const fallbackCost = calculateUSDCost(resolvedModel, fallbackUsage)
       costUSD += addToTotalSessionCost(
         fallbackCost,
@@ -3413,9 +3578,23 @@ async function* queryModel(
     }
   }
 
-  // Mark all registered tools as sent to API so they become eligible for deletion
-  if (feature('CACHED_MICROCOMPACT') && cachedMCEnabled) {
-    markToolsSentToAPIState()
+  // Mark the tools actually present in the dispatched payload as sent so they
+  // become eligible for deletion. Only main-thread queries own cachedMCState; a
+  // subagent/side-question/forked-agent success must not advance the cursor (it
+  // would mark the main thread's unsent tool results as sent and make them
+  // deletable). The transport/prompt-caching gate is already folded into
+  // cachedMCEnabled, so this adds the source check on top. Passing only the
+  // reference-tagged tool ids prevents the cursor from marking tools whose
+  // result never received a cache_reference (tool results in the marker
+  // message) or tools dropped from the request (hybrid selection, pairing
+  // repair, media strip) — those must not be deletable against a cache entry
+  // that was never established or whose delete edits have no target.
+  if (
+    feature('CACHED_MICROCOMPACT') &&
+    cachedMCEnabled &&
+    isMainThreadQuerySource(options.querySource)
+  ) {
+    markToolsSentToAPIState(Array.from(dispatchedTaggedToolIds))
   }
 
   // Track the last requestId for the main conversation chain so shutdown
@@ -3650,6 +3829,8 @@ type CachedMCEditsBlock = {
 
 type CachedMCPinnedEdits = {
   userMessageIndex: number
+  /** Stable uuid of the pinned user message; replay resolves by uuid. */
+  messageUuid?: string
   block: CachedMCEditsBlock
 }
 
@@ -3662,6 +3843,7 @@ export function addCacheBreakpoints(
   newCacheEdits?: CachedMCEditsBlock | null,
   pinnedEdits?: CachedMCPinnedEdits[],
   skipCacheWrite = false,
+  taggedToolIdsOut?: Set<string>,
 ): MessageParam[] {
   logEvent('tengu_api_cache_breakpoints', {
     totalMessageCount: messages.length,
@@ -3718,9 +3900,33 @@ export function addCacheBreakpoints(
     return { ...block, edits: uniqueEdits }
   }
 
-  // Re-insert all previously-pinned cache_edits at their original positions
+  // Re-insert all previously-pinned cache_edits. Resolve each pin's position
+  // by the pinned message's uuid against the input array instead of trusting
+  // the captured index: the API message list can gain or lose request-only
+  // messages (e.g. the per-request deferred-tools meta message prepended in
+  // queryModel) between requests, which shifts every captured index and makes
+  // the replay point at a different message. The uuid is the stable identity
+  // across requests. A pin whose message has since left the conversation is
+  // skipped rather than falling back to the captured index, which would now
+  // point at a different message; the captured index is only a fallback for
+  // legacy pins recorded before the uuid field existed.
   for (const pinned of pinnedEdits ?? []) {
-    const msg = result[pinned.userMessageIndex]
+    let resolvedIndex: number
+    if (pinned.messageUuid !== undefined) {
+      const idx = messages.findIndex(
+        msg => msg.type === 'user' && msg.uuid === pinned.messageUuid,
+      )
+      if (idx < 0) {
+        // The pinned message is no longer in the conversation — skip this pin
+        // rather than replaying against a different message.
+        continue
+      }
+      resolvedIndex = idx
+    } else {
+      // Legacy pin with no uuid: fall back to the captured index.
+      resolvedIndex = pinned.userMessageIndex
+    }
+    const msg = result[resolvedIndex]
     if (msg && msg.role === 'user') {
       if (!Array.isArray(msg.content)) {
         msg.content = [{ type: 'text', text: msg.content as string }]
@@ -3743,8 +3949,10 @@ export function addCacheBreakpoints(
             msg.content = [{ type: 'text', text: msg.content as string }]
           }
           insertBlockAfterToolResults(msg.content, dedupedNewEdits)
-          // Pin so this block is re-sent at the same position in future calls
-          pinCacheEdits(i, newCacheEdits)
+          // Pin so this block is re-sent at the same position in future calls.
+          // The uuid resolves the position across requests (the input array
+          // index i is only a fallback for messages without a uuid).
+          pinCacheEdits(i, newCacheEdits, messages[i]?.type === 'user' ? messages[i]?.uuid : undefined)
 
           logForDebugging(
             `Added cache_edits block with ${dedupedNewEdits.edits.length} deletion(s) to message[${i}]: ${dedupedNewEdits.edits.map(e => e.cache_reference).join(', ')}`,
@@ -3795,6 +4003,13 @@ export function addCacheBreakpoints(
             msg.content[j] = Object.assign({}, block, {
               cache_reference: block.tool_use_id,
             })
+            // Record the reference-tagged tool id so the caller can mark only
+            // these tools as sent/deletable. Tool results in the marker message
+            // (i >= lastCCMsg) never receive cache_reference, so they must not
+            // be tracked as deletable.
+            if (taggedToolIdsOut) {
+              taggedToolIdsOut.add(block.tool_use_id)
+            }
           }
         }
       }

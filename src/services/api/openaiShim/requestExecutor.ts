@@ -2,12 +2,16 @@ import type { CredentialLease, CredentialPool } from '../credentialPool.js'
 import type { OpenAICompatibilityFailure } from '../openaiErrorClassification.js'
 import type { OpenAIShimRuntimeContext } from '../../../integrations/runtimeMetadata.js'
 import { getCommandcodeChatCompletionsModelError } from '../../../integrations/gateways/commandcode.js'
+import { getOpenRouterAttributionHeaders } from '../../../integrations/openrouterAttribution.js'
+import { isCanonicalCommandcodeInferenceBaseUrl } from '../../../integrations/routeMetadata.js'
 import {
   redactEncodedSecretSubstringsForDisplay,
   redactSecretSubstringsForDisplay,
 } from '../../../utils/providerSecrets.js'
 import { parseCustomHeadersEnv } from '../../../utils/providerCustomHeaders.js'
 import { getOpenClaudeUserAgent } from '../../../utils/userAgent.js'
+
+const COMMANDCODE_SESSION_HEADER = 'CommandCode-Session-Id'
 
 export function formatRetryAfterHint(response: Response): string {
   const retryAfter = response.headers.get('retry-after')
@@ -276,11 +280,31 @@ export async function executeOpenAIRequest(
         ([name]) => !unsupportedCustomHeaderNames?.has(name.toLowerCase()),
       ),
     )
+  const clientHeaders = filterUnsupportedCustomHeaders(defaultHeaders)
+  const perRequestHeaders = filterUnsupportedCustomHeaders(
+    filterAnthropicHeaders(options?.headers),
+  )
   const baseHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
     ...filterAnthropicHeaders(shimConfig.headers),
-    ...filterUnsupportedCustomHeaders(defaultHeaders),
-    ...filterUnsupportedCustomHeaders(filterAnthropicHeaders(options?.headers)),
+    ...getOpenRouterAttributionHeaders(
+      request.baseUrl,
+      clientHeaders,
+      perRequestHeaders,
+    ),
+    ...clientHeaders,
+    ...perRequestHeaders,
+  }
+  // Command Code requires one session ID per conversation, so a custom value,
+  // which would be the same for all of them, is replaced. Set it here, not per
+  // attempt, so that retries send the same one.
+  if (isCanonicalCommandcodeInferenceBaseUrl(request.baseUrl)) {
+    for (const name of Object.keys(baseHeaders)) {
+      if (name.toLowerCase() === COMMANDCODE_SESSION_HEADER.toLowerCase()) {
+        delete baseHeaders[name]
+      }
+    }
+    baseHeaders[COMMANDCODE_SESSION_HEADER] = getSessionId()
   }
 
   const isGemini = isGeminiMode()
@@ -785,8 +809,12 @@ export async function executeOpenAIRequest(
       headersWithRequestUrl(responseHeaders, requestUrl),
     )
     // The SDK prefers a JSON error body over the supplied message. Retain the
-    // throttle marker needed by withRetry without discarding the error payload.
-    if (status === 403 && failure.category === 'rate_limited') {
+    // markers that withRetry (throttling) and the query loop (compact and retry)
+    // need, without discarding the error payload.
+    if (
+      (status === 403 && failure.category === 'rate_limited') ||
+      failure.category === 'context_overflow'
+    ) {
       apiError.message = message
     }
     throw apiError

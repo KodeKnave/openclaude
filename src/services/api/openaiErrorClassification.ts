@@ -129,9 +129,16 @@ function getErrorCode(error: unknown): string | undefined {
   return undefined
 }
 
+function normalizeHostname(hostname: string): string {
+  const lower = hostname.toLowerCase()
+  return lower.startsWith('[') && lower.endsWith(']')
+    ? lower.slice(1, -1)
+    : lower
+}
+
 function getHostname(url: string): string | null {
   try {
-    return new URL(url).hostname.toLowerCase()
+    return normalizeHostname(new URL(url).hostname)
   } catch {
     return null
   }
@@ -139,13 +146,14 @@ function getHostname(url: string): string | null {
 
 function isLocalhostLikeHostname(hostname: string | null): boolean {
   if (!hostname) return false
-  if (LOCALHOST_HOSTNAMES.has(hostname)) return true
-  return /^127\./.test(hostname)
+  const normalized = normalizeHostname(hostname)
+  if (LOCALHOST_HOSTNAMES.has(normalized)) return true
+  return /^127\./.test(normalized)
 }
 
 export function isLocalhostLikeHost(host: string | null | undefined): boolean {
   if (!host) return false
-  return isLocalhostLikeHostname(host.toLowerCase())
+  return isLocalhostLikeHostname(host)
 }
 
 function isContextOverflowMessage(body: string): boolean {
@@ -157,7 +165,10 @@ function isContextOverflowMessage(body: string): boolean {
     lower.includes('maximum context') ||
     lower.includes('input length') ||
     lower.includes('payload too large') ||
-    lower.includes('prompt is too long')
+    lower.includes('prompt is too long') ||
+    // llama.cpp. Proxies may forward only the message and not the error type.
+    lower.includes('exceed_context_size_error') ||
+    lower.includes('available context size')
   )
 }
 

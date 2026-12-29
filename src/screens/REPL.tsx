@@ -142,11 +142,12 @@ import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/grow
 import { textForResubmit, handleMessageFromStream, type StreamingToolUse, type StreamingThinking, isCompactBoundaryMessage, getMessagesAfterCompactBoundary, getContentText, createUserMessage, createAssistantMessage, createTurnDurationMessage, createAgentsKilledMessage, createSystemMessage, createCommandInputMessage, formatCommandInputTags } from '../utils/messages.js';
 import { getCurrentTurnCacheMetrics, resetCurrentTurn } from '../services/api/cacheStatsTracker.js';
 import { formatCacheMetricsCompact, formatCacheMetricsFull } from '../services/api/cacheMetrics.js';
-import { generateSessionTitle, titleOrNullForPromptFallback } from '../utils/sessionTitle.js';
-import { BASH_INPUT_TAG, COMMAND_MESSAGE_TAG, COMMAND_NAME_TAG, LOCAL_COMMAND_STDOUT_TAG } from '../constants/xml.js';
+import { generateTerminalTitleOnce, type GeneratedTerminalTitle } from '../utils/sessionTitle.js';
+import { LOCAL_COMMAND_STDOUT_TAG } from '../constants/xml.js';
 import { escapeXml } from '../utils/xml.js';
+import { mainResponseProgress } from '../utils/responseProgress.js';
 import type { ThinkingConfig } from '../utils/thinking.js';
-import { gracefulShutdownSync, isShuttingDown } from '../utils/gracefulShutdown.js';
+import { gracefulShutdownSync, isShuttingDown, subscribeToShutdown } from '../utils/gracefulShutdown.js';
 import { buildConcurrentRequeuedPrompt, handlePromptSubmit, isNormalLocalUserPrompt, type PromptInputHelpers } from '../utils/handlePromptSubmit.js';
 import { applyInterruptionCorrectionAutoRestore, applyInterruptionCorrectionAwareMessageUpdate, buildInterruptionCorrectionMessageViews, InterruptionCorrectionTracker } from '../utils/interruptionCorrection.js';
 import { useQueueProcessor } from '../hooks/useQueueProcessor.js';
@@ -282,6 +283,7 @@ import { AwsAuthStatusBox } from '../components/AwsAuthStatusBox.js';
 import { useRateLimitWarningNotification } from 'src/hooks/notifs/useRateLimitWarningNotification.js';
 import { useDeprecationWarningNotification } from 'src/hooks/notifs/useDeprecationWarningNotification.js';
 import { useNpmDeprecationNotification } from 'src/hooks/notifs/useNpmDeprecationNotification.js';
+import { useUpdateAvailableNotification } from 'src/hooks/notifs/useUpdateAvailableNotification.js';
 import { useIDEStatusIndicator } from 'src/hooks/notifs/useIDEStatusIndicator.js';
 import { useModelMigrationNotifications } from 'src/hooks/notifs/useModelMigrationNotifications.js';
 import { useCanSwitchToExistingSubscription } from 'src/hooks/notifs/useCanSwitchToExistingSubscription.js';
@@ -893,7 +895,7 @@ export function REPL({
   const [ideSelection, setIDESelection] = useState<IDESelection | undefined>(undefined);
   const [ideToInstallExtension, setIDEToInstallExtension] = useState<IdeType | null>(null);
   const [ideInstallationStatus, setIDEInstallationStatus] = useState<IDEExtensionInstallationStatus | null>(null);
-  const [showIdeOnboarding, setShowIdeOnboarding] = useState(false);
+  const [ideOnboardingIdeType, setIdeOnboardingIdeType] = useState<IdeType | null>(null);
   const [showEffortCallout, setShowEffortCallout] = useState(() => shouldShowEffortCallout(mainLoopModel));
   const showRemoteCallout = useAppState(s => s.showRemoteCallout);
   const [showDesktopUpsellStartup, setShowDesktopUpsellStartup] = useState(() => shouldShowDesktopUpsellStartup());
@@ -916,6 +918,7 @@ export function REPL({
   useFastModeNotification();
   useDeprecationWarningNotification(mainLoopModel);
   useNpmDeprecationNotification();
+  useUpdateAvailableNotification();
   useInstallMessages();
   useChromeExtensionNotification();
   useOfficialMarketplaceNotification();
@@ -1276,14 +1279,13 @@ export function REPL({
   // the agent name, which wins over the Haiku-extracted topic;
   // all fall back to the product name.
   const terminalTitleFromRename = useAppState(s => s.settings.terminalTitleFromRename) !== false;
-  const sessionTitle = terminalTitleFromRename ? getCurrentSessionTitle(getSessionId()) : undefined;
-  const [haikuTitle, setHaikuTitle] = useState<string>();
-  // Gates the one-shot Haiku call that generates the tab title. Seeded true
-  // on resume (initialMessages present) so we don't re-title a resumed
-  // session from mid-conversation context.
-  const haikuTitleAttemptedRef = useRef((initialMessages?.length ?? 0) > 0);
+  const titleSessionId = getSessionId();
+  const sessionTitle = terminalTitleFromRename ? getCurrentSessionTitle(titleSessionId) : undefined;
+  const [haikuTitle, setHaikuTitle] = useState<GeneratedTerminalTitle>();
+  // Don't title a resumed session from mid-conversation context.
+  const titleAttemptedSessionRef = useRef(initialMessages?.length ? titleSessionId : undefined);
   const agentTitle = mainThreadAgentDefinition?.agentType;
-  const terminalTitle = sessionTitle ?? agentTitle ?? haikuTitle ?? 'OpenClaude';
+  const terminalTitle = sessionTitle ?? agentTitle ?? (haikuTitle?.sessionId === titleSessionId ? haikuTitle.title : 'OpenClaude');
   const isWaitingForApproval = activeToolUseConfirmQueue.length > 0 || promptQueue.length > 0 || pendingWorkerRequest || pendingSandboxRequest;
   // Local-jsx commands (like /plugin, /config) show user-facing dialogs that
   // wait for input. Require jsx != null — if the flag is stuck true but jsx
@@ -1956,6 +1958,7 @@ export function REPL({
     // QueryGuard calls this before forceEnd(); defer UI cleanup until after
     // the guard has released so the normal stale-generation finally path skips.
     queueMicrotask(() => {
+      mainResponseProgress.finish(timeout.generation);
       logQueryLifecycle('abort_acknowledged', timeout.context, formatQueryLifecycleAbortSignalReason(timeoutAbortReason));
       resetLoadingState();
       setAbortController(null);
@@ -1967,7 +1970,8 @@ export function REPL({
     return queryGuard.setTimeoutHandler(abortTimedOutQuery);
   }, [abortTimedOutQuery, queryGuard]);
 
-  const showSpinner = (!toolJSX || toolJSX.showSpinner === true) && activeToolUseConfirmQueue.length === 0 && promptQueue.length === 0 && (
+  const shuttingDown = React.useSyncExternalStore(subscribeToShutdown, isShuttingDown);
+  const showSpinner = !shuttingDown && (!toolJSX || toolJSX.showSpinner === true) && activeToolUseConfirmQueue.length === 0 && promptQueue.length === 0 && (
     // Show spinner during input processing, API call, while teammates are running,
     // or while pending task notifications are queued (prevents spinner bounce between consecutive notifications)
     isLoading || userInputOnProcessing || hasRunningTeammates ||
@@ -2024,7 +2028,7 @@ export function REPL({
     autoConnectIdeFlag,
     ideToInstallExtension,
     setDynamicMcpConfig,
-    setShowIdeOnboarding,
+    onShowIdeOnboarding: setIdeOnboardingIdeType,
     setIDEInstallationState: setIDEInstallationStatus
   });
   useFileHistorySnapshotInit(initialFileHistorySnapshots, fileHistory, fileHistoryState => setAppState(prev => ({
@@ -2213,11 +2217,6 @@ export function REPL({
         // cached name and write it to the wrong transcript on first message.
         clearSessionMetadata();
         restoreSessionMetadata(log);
-        // Resumed sessions shouldn't re-title from mid-conversation context
-        // (same reasoning as the useRef seed), and the previous session's
-        // Haiku title shouldn't carry over.
-        haikuTitleAttemptedRef.current = true;
-        setHaikuTitle(undefined);
 
         // Exit any worktree a prior /resume entered, then cd into the one
         // this session was in. Without the exit, resuming from worktree B
@@ -2278,6 +2277,8 @@ export function REPL({
         setToolJSX(null);
         setInputValue('');
         setResumeCompactPending(compactPending);
+        titleAttemptedSessionRef.current = getSessionId();
+        setHaikuTitle(undefined);
         setConversationId(sessionId);
 
         logEvent('tengu_session_resumed', {
@@ -2459,7 +2460,7 @@ export function REPL({
     if (feature('ULTRAPLAN') && allowDialogsWithAnimation && !isLoading && ultraplanLaunchPending) return 'ultraplan-launch';
 
     // Onboarding dialogs (special conditions)
-    if (allowDialogsWithAnimation && showIdeOnboarding) return 'ide-onboarding';
+    if (allowDialogsWithAnimation && ideOnboardingIdeType) return 'ide-onboarding';
 
     // Effort callout (shown once for recent Opus users when effort is enabled)
     if (allowDialogsWithAnimation && showEffortCallout) return 'effort-callout';
@@ -2553,6 +2554,7 @@ export function REPL({
       logQueryLifecycle('abort_requested', cancelContext, formatQueryLifecycleAbortSignalReason('user-cancel'));
     }
     queryGuard.forceEnd('user-abort', 'user-cancel');
+    if (cancelContext) mainResponseProgress.finish(cancelContext.queryGeneration);
     skipIdleCheckRef.current = false;
 
     // Preserve partially-streamed text so the user can read what was
@@ -3322,29 +3324,8 @@ export function REPL({
     // Mark onboarding as complete when any user message is sent to Claude
     void maybeMarkProjectOnboardingComplete();
 
-    // Extract a session title from the first real user message. One-shot
-    // via ref (was tengu_birch_mist experiment: first-message-only to save
-    // Haiku calls). The ref replaces the old `messages.length <= 1` check,
-    // which was broken by SessionStart hook messages (prepended via
-    // useDeferredHookMessages) and attachment messages (appended by
-    // processTextPrompt) — both pushed length past 1 on turn one, so the
-    // title silently fell through to the "Claude Code" default.
-    if (!titleDisabled && !sessionTitle && !agentTitle && !haikuTitleAttemptedRef.current) {
-      const firstUserMessage = newMessages.find(m => m.type === 'user' && !m.isMeta);
-      const text = firstUserMessage?.type === 'user' ? getContentText(firstUserMessage.message.content) : null;
-      // Skip synthetic breadcrumbs — slash-command output, prompt-skill
-      // expansions (/commit → <command-message>), local-command headers
-      // (/help → <command-name>), and bash-mode (!cmd → <bash-input>).
-      // None of these are the user's topic; wait for real prose.
-      if (text && !text.startsWith(`<${LOCAL_COMMAND_STDOUT_TAG}>`) && !text.startsWith(`<${COMMAND_MESSAGE_TAG}>`) && !text.startsWith(`<${COMMAND_NAME_TAG}>`) && !text.startsWith(`<${BASH_INPUT_TAG}>`)) {
-        haikuTitleAttemptedRef.current = true;
-        void generateSessionTitle(text, new AbortController().signal).then(title => {
-          const generatedTitle = titleOrNullForPromptFallback(title);
-          if (generatedTitle) setHaikuTitle(generatedTitle); else haikuTitleAttemptedRef.current = false;
-        }, () => {
-          haikuTitleAttemptedRef.current = false;
-        });
-      }
+    if (!titleDisabled && !sessionTitle && !agentTitle) {
+      void generateTerminalTitleOnce(titleAttemptedSessionRef, newMessages, setHaikuTitle);
     }
 
     // Apply slash-command-scoped allowedTools (from skill frontmatter) to the
@@ -3463,6 +3444,7 @@ export function REPL({
             onModelRequestStart?.()
           }
         : undefined,
+      onProviderDispatchAccepted: () => mainResponseProgress.start(queryGeneration),
       systemPrompt,
       userContext,
       systemContext,
@@ -3481,7 +3463,10 @@ export function REPL({
     const queryTerminal = await driveQueryEvents(
       queryGenerator,
       reason => queryGuard.registerActivity(reason, queryGeneration),
-      onQueryEvent,
+      event => {
+        mainResponseProgress.onEvent(event, queryGeneration);
+        onQueryEvent(event);
+      },
     );
     if (isBuddyEnabled()) {
       void fireCompanionObserver(messagesRef.current, reaction => setAppState(prev => prev.companionReaction === reaction ? prev : {
@@ -3646,6 +3631,7 @@ export function REPL({
       }
       throw error;
     } finally {
+      mainResponseProgress.finish(thisGeneration);
       // The ref is only an ownership marker for the currently foregrounded
       // prompt. A background handoff already captured the budget object, so
       // clear the ref on every terminal path without disturbing a newer query.
@@ -3871,8 +3857,6 @@ export function REPL({
           setAppState,
           setConversationId
         });
-        haikuTitleAttemptedRef.current = false;
-        setHaikuTitle(undefined);
         bashTools.current.clear();
         bashToolsProcessedIdx.current = 0;
 
@@ -5591,8 +5575,6 @@ export function REPL({
                 setAppState,
                 setConversationId
               });
-              haikuTitleAttemptedRef.current = false;
-              setHaikuTitle(undefined);
               bashTools.current.clear();
               bashToolsProcessedIdx.current = 0;
             }
@@ -5619,7 +5601,7 @@ export function REPL({
               });
             }
           }} />}
-          {focusedInputDialog === 'ide-onboarding' && <IdeOnboardingDialog onDone={() => setShowIdeOnboarding(false)} installationStatus={ideInstallationStatus} />}
+          {focusedInputDialog === 'ide-onboarding' && <IdeOnboardingDialog onDone={() => setIdeOnboardingIdeType(null)} installationStatus={ideInstallationStatus} selectedIdeType={ideOnboardingIdeType} />}
           {focusedInputDialog === 'effort-callout' && <EffortCallout model={mainLoopModel} onDone={selection => {
             setShowEffortCallout(false);
             if (selection !== 'dismiss') {
@@ -5696,7 +5678,7 @@ export function REPL({
 
           {mrRender()}
 
-          {!toolJSX?.shouldHidePromptInput && !focusedInputDialog && !isExiting && !disabled && !cursor && !isShuttingDown() && <>
+          {!toolJSX?.shouldHidePromptInput && !focusedInputDialog && !isExiting && !disabled && !cursor && !shuttingDown && <>
             {autoRunIssueReason && <AutoRunIssueNotification onRun={handleAutoRunIssue} onCancel={handleCancelAutoRunIssue} reason={getAutoRunIssueReasonText(autoRunIssueReason)} />}
             {postCompactSurvey.state !== 'closed' ? <FeedbackSurvey state={postCompactSurvey.state} lastResponse={postCompactSurvey.lastResponse} handleSelect={postCompactSurvey.handleSelect} inputValue={inputValue} setInputValue={setInputValue} /> : memorySurvey.state !== 'closed' ? <FeedbackSurvey state={memorySurvey.state} lastResponse={memorySurvey.lastResponse} handleSelect={memorySurvey.handleSelect} handleTranscriptSelect={memorySurvey.handleTranscriptSelect} inputValue={inputValue} setInputValue={setInputValue} message="How well did Claude use its memory? (optional)" /> : <FeedbackSurvey state={feedbackSurvey.state} lastResponse={feedbackSurvey.lastResponse} handleSelect={feedbackSurvey.handleSelect} handleTranscriptSelect={feedbackSurvey.handleTranscriptSelect} inputValue={inputValue} setInputValue={setInputValue} />}
             {/* Frustration-triggered transcript sharing prompt */}

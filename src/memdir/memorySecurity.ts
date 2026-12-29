@@ -4,7 +4,9 @@ import {
   redactSecretSubstringsForDisplay,
 } from '../utils/providerSecrets.js'
 import {
+  BARE_PEM_PLACEHOLDER,
   redactLikelySecrets,
+  redactPrivateKeyBlocks,
   redactUrlForDisplay,
   shouldRedactUrlQueryParam,
 } from '../utils/redaction.js'
@@ -57,7 +59,9 @@ export function looksLikeMemorySecretValue(value: string): boolean {
 function redactCredentialContext(value: string): string {
   const credentialName =
     '(?:api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|password|passwd|passphrase|pwd|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|credential|secret)'
-  const credentialValue = '(?:`[^`\\n]+`|"[^"\\n]+"|\'[^\'\\n]+\'|[^\\s,;.!?]+)'
+  // A PEM pass can leave a complete placeholder just before a closing JSON
+  // quote. Do not consume that quote as part of an unquoted credential.
+  const credentialValue = '(?:\\[REDACTED\\](?="\\s*[,}\\]])|`[^`\\n]+`|"[^"\\n]+"|\'[^\'\\n]+\'|[^\\s,;.!?]+)'
 
   // Explicit assignment language: "password is ...", "token: ...", etc.
   let redacted = value.replace(
@@ -111,7 +115,7 @@ function protectUrls(value: string): { text: string; restore: (text: string) => 
   return {
     text,
     restore: sanitized => urls.reduce(
-      (current, url, index) => current.replace(`__OPENCLAUDE_MEMORY_URL_${index}__`, url),
+      (current, url, index) => current.replace(`__OPENCLAUDE_MEMORY_URL_${index}__`, () => url),
       sanitized,
     ),
   }
@@ -133,12 +137,14 @@ export function sanitizeMemoryText(value: unknown): SanitizedMemoryText {
     return { text: REDACTED_VALUE, changed: true, wholeSecret: true }
   }
 
-  const protectedUrls = protectUrls(input)
+  // Mask whole keys before URL and credential passes can split them up.
+  const protectedUrls = protectUrls(redactPrivateKeyBlocks(input))
   let text = redactSecretSubstringsForDisplay(protectedUrls.text, process.env) ?? protectedUrls.text
   text = redactLikelySecrets(text)
   text = redactCredentialContext(text)
   text = redactOpaqueBase64Tokens(text)
-  text = protectedUrls.restore(text)
+  // A key inside a protected URL still holds the PEM placeholder.
+  text = protectedUrls.restore(text).replaceAll(BARE_PEM_PLACEHOLDER, REDACTED_VALUE)
 
   return { text, changed: text !== input, wholeSecret: false }
 }

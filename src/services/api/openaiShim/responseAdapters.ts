@@ -151,7 +151,8 @@ export async function* openaiStreamToAnthropic(
       mergeGeminiThoughtSignature,
       parseRawToolCallsRequestedText,
       parseTextToolCalls,
-      parseXmlToolCalls,
+      parseXmlToolCalls: (text, allowHy3 = false, mode) =>
+        parseXmlToolCallsModule(text, allowHy3, nextTextToolCallSequence, mode),
       readWithIdleTimeout,
       repairPossiblyTruncatedObjectJson,
       stripRanges,
@@ -175,7 +176,13 @@ export function convertGeminiToAnthropicResponse(
 
   for (const part of candidateContent?.parts ?? []) {
     const text = part.text as string | undefined
-    if (text) content.push({ type: 'text', text })
+    if (text) {
+      content.push(
+        part.thought === true
+          ? { type: 'thinking', thinking: text }
+          : { type: 'text', text },
+      )
+    }
     const functionCall = part.functionCall as {
       name?: string
       args?: unknown
@@ -189,6 +196,19 @@ export function convertGeminiToAnthropicResponse(
         input: functionCall.args ?? {},
       })
     }
+  }
+
+  // Same visible notice as the Gemini stream and the OpenAI-compatible paths,
+  // so a blocked reply is not mistaken for a complete one.
+  if (
+    !hasToolUse &&
+    (candidate?.finishReason === 'SAFETY' ||
+      candidate?.finishReason === 'RECITATION')
+  ) {
+    content.push({
+      type: 'text',
+      text: '\n\n[Content blocked by provider safety filter]',
+    })
   }
 
   const usageMetadata = data.usageMetadata as Record<string, number> | undefined
@@ -205,7 +225,9 @@ export function convertGeminiToAnthropicResponse(
         : 'end_turn',
     stop_sequence: null,
     usage: buildAnthropicUsageFromRawUsage({
-      input_tokens: usageMetadata?.promptTokenCount ?? 0,
+      input_tokens:
+        (usageMetadata?.promptTokenCount ?? 0) +
+        (usageMetadata?.toolUsePromptTokenCount ?? 0),
       output_tokens:
         (usageMetadata?.candidatesTokenCount ?? 0) +
         (usageMetadata?.thoughtsTokenCount ?? 0),

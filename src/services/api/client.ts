@@ -3,8 +3,10 @@ import { randomUUID } from 'crypto'
 import {
   checkAndRefreshOAuthTokenIfNeeded,
   getAnthropicApiKey,
+  getAnthropicApiKeyWithSource,
   getApiKeyFromApiKeyHelper,
   getClaudeAIOAuthTokens,
+  isApiKeyHelperBlockedByWorkspaceTrust,
   isClaudeAISubscriber,
   refreshAndGetAwsCredentials,
   refreshGcpCredentialsIfNeeded,
@@ -32,6 +34,7 @@ import {
   getSessionId,
 } from '../../bootstrap/state.js'
 import { getOauthConfig } from '../../constants/oauth.js'
+import { reportWorkspaceTrustDenied } from '../../utils/config.js'
 import { isDebugToStdErr, logForDebugging } from '../../utils/debug.js'
 import {
   getAWSRegion,
@@ -55,6 +58,7 @@ import {
   resolveEnvOnlyProviderRouteId,
 } from '../../integrations/routeMetadata.js'
 import { resolveOpenAIShimRuntimeContext } from '../../integrations/runtimeMetadata.js'
+import { getOpenRouterAttributionHeaders } from '../../integrations/openrouterAttribution.js'
 import {
   DEFAULT_GEMINI_VERTEX_MODEL,
   getGeminiVertexEndpointError,
@@ -603,6 +607,9 @@ export async function getAnthropicClient({
     reasoningControl.levels.includes('low') &&
     reasoningControl.levels.includes('high') &&
     reasoningControl.levels.includes('max')
+  // The direct API distinguishes max from xhigh on models that list both.
+  const openAIAllowsMax = effortRuntimeContext?.routeId === 'openai' &&
+    reasoningControl?.levels.includes('max')
   const appliedEffort = effortModel && effortValue !== undefined
     ? resolveAppliedEffort(
       effortModel,
@@ -618,7 +625,7 @@ export async function getAnthropicClient({
       ? (reasoningControl?.source === 'metadata' &&
           reasoningControl.wireFormat === 'reasoning_effort' &&
           appliedEffortLevel === 'max' &&
-          k3ReasoningControl
+          (k3ReasoningControl || openAIAllowsMax)
             ? 'max'
           : shimWireEffort(effortModel ?? '', appliedEffortLevel))
       : undefined
@@ -726,6 +733,7 @@ export async function getAnthropicClient({
       defaultHeaders,
       getIsNonInteractiveSession(),
       usesCustomAnthropicAuthToken ? anthropicAuthToken : undefined,
+      apiKey,
     )
   } else if (apiProvider === 'firstParty' && !isFirstPartyBaseUrl) {
     removeManagedAnthropicAuthHeaders(defaultHeaders)
@@ -774,10 +782,10 @@ export async function getAnthropicClient({
   // messages API — set OPENCLAUDE_GITHUB_ANTHROPIC_API=1 to opt in.
   if (isGithubNativeAnthropicMode(model)) {
     const githubBaseUrl =
-      process.env.OPENAI_BASE_URL?.replace(/\/$/, '') ??
+      process.env.OPENAI_BASE_URL?.trim().replace(/\/$/, '') ||
       'https://api.githubcopilot.com'
     const githubToken =
-      process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? ''
+      process.env.GITHUB_TOKEN?.trim() || process.env.GH_TOKEN?.trim() || ''
     const nativeArgs: ConstructorParameters<typeof Anthropic>[0] = {
       ...ARGS,
       baseURL: githubBaseUrl,
@@ -1053,18 +1061,64 @@ export async function getAnthropicClient({
         ? { baseURL: process.env.ANTHROPIC_BASE_URL.replace(/\/v1\/?$/i, '') }
         : {}),
     ...ARGS,
+    defaultHeaders: {
+      ...getOpenRouterAttributionHeaders(
+        process.env.ANTHROPIC_BASE_URL,
+        defaultHeaders,
+      ),
+      ...defaultHeaders,
+    },
     ...(isDebugToStdErr() && { logger: createStderrLogger() }),
   }
 
   return new Anthropic(clientConfig)
 }
 
+function resolveAllowedCredentialWithoutApiKeyHelper(
+  apiKey?: string,
+): string | null {
+  const directCredential =
+    apiKey?.trim() || process.env.ANTHROPIC_API_KEY?.trim()
+  if (directCredential) {
+    return directCredential
+  }
+  try {
+    const { key, source } = getAnthropicApiKeyWithSource({
+      skipRetrievingKeyFromApiKeyHelper: true,
+    })
+    if (source === 'apiKeyHelper' || source === 'none') {
+      return null
+    }
+    return key?.trim() || null
+  } catch {
+    // No allowed non-helper credential is available (for example the CI/test
+    // resolver throws when no API key is configured).
+    return null
+  }
+}
+
 async function configureApiKeyHeaders(
   headers: Record<string, string>,
   isNonInteractiveSession: boolean,
   authToken?: string,
+  apiKey?: string,
 ): Promise<void> {
-  const token = authToken || (await getApiKeyFromApiKeyHelper(isNonInteractiveSession))
+  let token: string | null | undefined = authToken
+  if (!token) {
+    if (isApiKeyHelperBlockedByWorkspaceTrust()) {
+      // Skip the repository-controlled helper. Keep the diagnostic visible,
+      // but only fail when no allowed credential can authenticate the request.
+      const diagnostic = reportWorkspaceTrustDenied('apiKeyHelper')
+      const allowedCredential = resolveAllowedCredentialWithoutApiKeyHelper(
+        apiKey,
+      )
+      if (!allowedCredential) {
+        throw new Error(diagnostic)
+      }
+      return
+    }
+    token = await getApiKeyFromApiKeyHelper(isNonInteractiveSession)
+  }
   if (token) {
     removeManagedAnthropicAuthHeaders(headers)
     headers['Authorization'] = `Bearer ${token}`

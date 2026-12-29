@@ -233,6 +233,7 @@ import {
   connectToServer,
   clearServerCache,
   fetchToolsForClient,
+  getMcpResourceTools,
   areMcpConfigsEqual,
   reconnectMcpServerImpl,
 } from 'src/services/mcp/client.js'
@@ -279,7 +280,9 @@ import {
 } from 'src/services/claudeAiLimits.js'
 import {
   getDefaultMainLoopModel,
+  getDefaultMainLoopModelSetting,
   getMainLoopModel,
+  getUserSpecifiedModelSetting,
   modelDisplayString,
   parseUserSpecifiedModel,
 } from 'src/utils/model/model.js'
@@ -373,7 +376,6 @@ import { removeTeammateFromTeamFile } from '../utils/swarm/teamHelpers.js'
 import { unassignTeammateTasks } from '../utils/tasks.js'
 import { getRunningTasks } from '../utils/task/framework.js'
 import { isBackgroundTask } from '../tasks/types.js'
-import { isLocalShellTask } from '../tasks/LocalShellTask/guards.js'
 import { killTask as killShellTask } from '../tasks/LocalShellTask/killShellTasks.js'
 import {
   getPrintBackgroundShellWaitMs,
@@ -566,6 +568,10 @@ export async function runHeadless(
   // managed-settings / policy updates) are fully applied.
   settingsChangeDetector.subscribe(source => {
     applySettingsChange(source, setAppState)
+    // A narrower availableModels must also apply to a model chosen earlier.
+    if (getAppState().mainLoopModelForSession !== null) {
+      syncSessionModel(setAppState)
+    }
 
     // In headless mode, also sync the denormalized fastMode field from
     // settings. The TUI manages fastMode via the UI so it skips this.
@@ -1426,6 +1432,13 @@ function runHeadlessStreaming(
   })
   let activeUserSpecifiedModel = options.userSpecifiedModel
 
+  function setSessionModelOverride(
+    model: Parameters<typeof setMainLoopModelOverride>[0],
+  ): void {
+    setMainLoopModelOverride(model)
+    syncSessionModel(setAppState)
+  }
+
   function injectModelSwitchBreadcrumbs(
     modelArg: string,
     resolvedModel: string,
@@ -1681,7 +1694,12 @@ function runHeadlessStreaming(
   const buildAllTools = (appState: AppState): Tools => {
     const assembledTools = assembleToolPool(
       appState.toolPermissionContext,
-      appState.mcp.tools,
+      [
+        ...appState.mcp.tools,
+        // Dynamic servers are mirrored in AppState (including toggles).
+        // SDK clients are kept separately. Neither goes through prefetch.
+        ...getMcpResourceTools([...appState.mcp.clients, ...sdkClients]),
+      ],
     )
     let allTools = uniqBy(
       mergeAndFilterTools(
@@ -2623,16 +2641,13 @@ function runHeadlessStreaming(
                 !hasWorkingInProcessTeammates(state),
             )
           ) {
-            const settling = runningBg.flatMap(t =>
-              isLocalShellTask(t) && t.shellCommand?.whenKillSettled
-                ? [t.shellCommand.whenKillSettled.bind(t.shellCommand)]
-                : [],
-            )
-            for (const t of runningBg) killShellTask(t.id, setAppState)
-            // Let tree-kill reach the shells' children (the server itself)
+            // killTask resolves once each shell's process tree has been
+            // signalled (bounded by the killProcessTree stall deadline) —
+            // let the kills reach the shells' children (the server itself)
             // before this process exits and orphans them.
+            const settling = runningBg.map(t => killShellTask(t.id, setAppState))
             await Promise.race([
-              Promise.all(settling.map(wait => wait())),
+              Promise.all(settling),
               sleep(3000),
             ])
             logForDiagnosticsNoPII('info', 'print_background_shells_stopped', {
@@ -3144,6 +3159,7 @@ function runHeadlessStreaming(
             options,
             agents,
             getAppState,
+            setSessionModelOverride,
           )
 
           // Enable prompt suggestions in AppState when SDK consumer opts in.
@@ -3193,7 +3209,7 @@ function runHeadlessStreaming(
               ? getDefaultMainLoopModel()
               : requestedModel
           activeUserSpecifiedModel = model
-          setMainLoopModelOverride(model)
+          setSessionModelOverride(model)
           notifySessionMetadataChanged({ model })
           injectModelSwitchBreadcrumbs(requestedModel, model)
 
@@ -3992,9 +4008,9 @@ function runHeadlessStreaming(
           // change is silently ignored (matching set_model at :2811).
           if ('model' in incoming) {
             if (incoming.model != null) {
-              setMainLoopModelOverride(String(incoming.model))
+              setSessionModelOverride(String(incoming.model))
             } else {
-              setMainLoopModelOverride(undefined)
+              setSessionModelOverride(undefined)
             }
           }
 
@@ -4198,7 +4214,7 @@ function runHeadlessStreaming(
                     const resolved =
                       model === 'default' ? getDefaultMainLoopModel() : model
                     activeUserSpecifiedModel = resolved
-                    setMainLoopModelOverride(resolved)
+                    setSessionModelOverride(resolved)
                   },
                   onSetMaxThinkingTokens(maxTokens) {
                     if (maxTokens === null) {
@@ -4615,6 +4631,17 @@ export function getCanUseToolFn(
   }
 }
 
+// The query loop reads the model from the app state, so the override alone does
+// not change it. mainLoopModelForSession, unlike mainLoopModel, is not saved to
+// the user settings.
+function syncSessionModel(
+  setAppState: (f: (prev: AppState) => AppState) => void,
+): void {
+  const mainLoopModelForSession =
+    getUserSpecifiedModelSetting() ?? getDefaultMainLoopModelSetting()
+  setAppState(prev => ({ ...prev, mainLoopModelForSession }))
+}
+
 async function handleInitializeRequest(
   request: SDKControlInitializeRequest,
   requestId: string,
@@ -4633,6 +4660,7 @@ async function handleInitializeRequest(
   },
   agents: AgentDefinition[],
   getAppState: () => AppState,
+  setSessionModelOverride: (model: string) => void,
 ): Promise<void> {
   if (initialized) {
     output.enqueue({
@@ -4692,7 +4720,7 @@ async function handleInitializeRequest(
         mainThreadAgent.model !== 'inherit'
       ) {
         const agentModel = parseUserSpecifiedModel(mainThreadAgent.model)
-        setMainLoopModelOverride(agentModel)
+        setSessionModelOverride(agentModel)
       }
 
       // SDK-defined agents arrive via init, so main.tsx's lookup missed them.

@@ -1,7 +1,8 @@
 import figures from 'figures'
 import * as React from 'react'
 import { DEFAULT_CODEX_BASE_URL } from '../services/api/providerConfig.js'
-import { Box, Text, useInput } from '../ink.js'
+import { Box, Link, Text, useInput } from '../ink.js'
+import { setClipboard } from '../ink/termio/osc.js'
 import { useTerminalSize } from '../hooks/useTerminalSize.js'
 import { useKeybinding } from '../keybindings/useKeybinding.js'
 import { useSetAppState } from '../state/AppState.js'
@@ -93,6 +94,7 @@ import {
   getProviderProfiles,
   resolveProfileCapabilityRouteId,
   setActiveProviderProfile,
+  setProviderProfileCompactModel,
   type ProviderPreset,
   type ProviderProfileInput,
   updateProviderProfile,
@@ -128,6 +130,8 @@ import {
   Select,
 } from './CustomSelect/index.js'
 import { Pane } from './design-system/Pane.js'
+import { FuzzyPicker } from './design-system/FuzzyPicker.js'
+import { KeyboardShortcutHint } from './design-system/KeyboardShortcutHint.js'
 import { Spinner } from './Spinner.js'
 import TextInput from './TextInput.js'
 import { ChatGPTPlanSetup } from './ChatGPTPlanSetup.js'
@@ -146,6 +150,8 @@ export type ProviderManagerResult = {
 type Props = {
   mode: 'first-run' | 'manage'
   onDone: (result?: ProviderManagerResult) => void
+  initialScreen?: 'select-preset' | 'codex-oauth'
+  presetSelection?: 'third-party' | 'custom'
 }
 
 type Screen =
@@ -171,6 +177,8 @@ type Screen =
   | 'select-active'
   | 'select-edit'
   | 'select-delete'
+  | 'select-compact-model'
+  | 'edit-compact-model'
 
 type CodexOAuthPersistenceResult = { warning?: string }
 type PersistCodexOAuthCredentials = (options?: {
@@ -181,6 +189,7 @@ type DraftField =
   | 'name'
   | 'baseUrl'
   | 'model'
+  | 'compactModel'
   | 'apiKey'
   | 'apiFormat'
   | 'authHeader'
@@ -188,6 +197,16 @@ type DraftField =
   | 'customHeaders'
 
 type ProviderDraft = Record<DraftField, string>
+
+function getProviderOptionText(node: React.ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (!node) return ''
+  if (Array.isArray(node)) return node.map(getProviderOptionText).join(' ')
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return getProviderOptionText(node.props.children)
+  }
+  return ''
+}
 
 type OllamaSelectionState =
   | { state: 'idle' }
@@ -233,6 +252,13 @@ const FORM_STEPS: Array<{
     label: 'Default model',
     placeholder: 'e.g. llama3.1:8b or glm-4.7; glm-4.7-flash',
     helpText: 'Model name(s) to use. Separate multiple with ";" or ","; first is default.',
+  },
+  {
+    key: 'compactModel',
+    label: 'Compaction model',
+    placeholder: 'Leave empty to use the global compaction model or the default model',
+    helpText: 'Optional. Model used for conversation compaction when this profile is active. Leave empty to use the global compaction model setting.',
+    optional: true,
   },
   {
     key: 'apiFormat',
@@ -288,6 +314,7 @@ function toDraft(profile: ProviderProfile): ProviderDraft {
     name: profile.name,
     baseUrl: profile.baseUrl,
     model: profile.model,
+    compactModel: profile.compactModel ?? '',
     apiKey: profile.apiKey ?? '',
     apiFormat: profile.apiFormat ?? 'auto',
     authHeader: profile.authHeader ?? '',
@@ -323,6 +350,7 @@ function presetToDraft(preset: ProviderPreset): ProviderDraft {
     name: defaults.name,
     baseUrl: defaults.baseUrl,
     model: defaults.model,
+    compactModel: '',
     apiKey: defaults.apiKey ?? '',
     apiFormat: 'chat_completions',
     authHeader: '',
@@ -624,7 +652,6 @@ function XaiOAuthSetup({
           <XaiManualCodeInput onSubmit={status.submitManualCode} />
         </>
       ) : null}
-      <Text dimColor>Press Esc to cancel and go back.</Text>
     </Box>
   )
 }
@@ -664,8 +691,10 @@ function XaiManualCodeInput({
 
 function CodexManualCallbackInput({
   onSubmit,
+  onCopy,
 }: {
   onSubmit: (input: string) => void
+  onCopy: () => void
 }): React.ReactNode {
   const [value, setValue] = React.useState('')
   const [cursorOffset, setCursorOffset] = React.useState(0)
@@ -673,10 +702,18 @@ function CodexManualCallbackInput({
   const inputColumns = Math.max(20, Math.min(120, terminalColumns - 12))
   return (
     <Box>
-      <Text>Callback URL › </Text>
+      <Text>Paste callback URL here if prompted › </Text>
       <TextInput
         value={value}
         onChange={setValue}
+        inputFilter={(input, key) => {
+          // Plain "c" can start a query-only callback (code=…&state=…).
+          if (input === 'c' && key.meta && !key.ctrl && !key.shift && !key.super) {
+            onCopy()
+            return ''
+          }
+          return input
+        }}
         cursorOffset={cursorOffset}
         onChangeCursorOffset={setCursorOffset}
         columns={inputColumns}
@@ -733,9 +770,19 @@ function CodexOAuthSetup({
     onAuthenticated: handleAuthenticated,
   })
   const [pasteError, setPasteError] = React.useState<string | undefined>()
+  const [showUrlPrompt, setShowUrlPrompt] = React.useState(false)
+  const [urlCopied, setUrlCopied] = React.useState(false)
   const isRemoteSession = Boolean(
     process.env['SSH_CONNECTION'] || process.env['SSH_CLIENT'],
   )
+  React.useEffect(() => {
+    if (status.state !== 'waiting') {
+      setShowUrlPrompt(false)
+      return
+    }
+    const timer = setTimeout(() => setShowUrlPrompt(true), 3000)
+    return () => clearTimeout(timer)
+  }, [status.state])
 
   if (status.state === 'error') {
     return (
@@ -761,65 +808,73 @@ function CodexOAuthSetup({
     )
   }
 
+  // SSH operators and failed-browser launches cannot use the auto-opened
+  // browser, so they need the paste field and SSH guidance on the first
+  // waiting frame. The 3s delay is only polish for the local auto-open path.
+  const showManualCallback =
+    showUrlPrompt ||
+    isRemoteSession ||
+    (status.state === 'waiting' && status.browserOpened === false)
+
   return (
     <Box flexDirection="column" gap={1}>
-      <Text color="remember" bold>
-        Codex OAuth
-      </Text>
-      <Text>
-        Sign in with your ChatGPT account in the browser. OpenClaude will store
-        the resulting Codex credentials securely and switch this session to the
-        new Codex login when setup completes.
-      </Text>
-      {status.state === 'starting' ? (
-        <Text dimColor>Starting local callback and preparing your browser...</Text>
-      ) : status.browserOpened === false ? (
-        <>
-          <Text color="warning">
-            Browser did not open automatically. Visit this URL to continue:
-          </Text>
-          <Text>{status.authUrl}</Text>
-        </>
-      ) : status.browserOpened === true ? (
-        <>
-          <Text dimColor>
-            Browser opened. Finish the ChatGPT sign-in there and this setup will
-            complete automatically.
-          </Text>
-          <Text>{status.authUrl}</Text>
-        </>
-      ) : (
-        <Text dimColor>Opening your browser...</Text>
+      {(status.state === 'starting' ||
+        (status.state === 'waiting' && !showManualCallback)) && (
+        <Box>
+          <Spinner />
+          <Text>Opening browser to sign in…</Text>
+        </Box>
       )}
       {status.state === 'waiting' ? (
         <>
-          {isRemoteSession ? (
-            <Text color="warning">
-              SSH session detected — the browser cannot reach this host's
-              localhost callback. After signing in, copy the full URL your
-              browser was redirected to (it starts with http://localhost:) and
-              paste it below.
-            </Text>
-          ) : (
-            <Text dimColor>
-              If the browser cannot reach localhost (remote / containerized
-              session), paste the full callback URL it was redirected to:
-            </Text>
-          )}
-          <CodexManualCallbackInput
-            onSubmit={input => {
-              const result = status.submitManualCallback(input)
-              if (!result.ok) {
-                setPasteError(result.error)
-              } else {
-                setPasteError(undefined)
-              }
-            }}
-          />
-          {pasteError ? <Text color="error">{pasteError}</Text> : null}
+          {showManualCallback ? (
+            <>
+              <Box flexDirection="column" gap={1} paddingBottom={1}>
+                <Box paddingX={1}>
+                  <Text dimColor>
+                    Browser didn&apos;t open? Use the URL below to sign in{' '}
+                  </Text>
+                  {urlCopied ? (
+                    <Text color="success">(Copied!)</Text>
+                  ) : (
+                    <Text dimColor>
+                      <KeyboardShortcutHint shortcut="alt+c" action="copy" parens />
+                    </Text>
+                  )}
+                </Box>
+                <Link url={status.authUrl}>
+                  <Text dimColor>{status.authUrl}</Text>
+                </Link>
+              </Box>
+              {isRemoteSession ? (
+                <Text color="warning">
+                  SSH session detected. After signing in, paste the full URL
+                  your browser was redirected to (it starts with
+                  http://localhost:).
+                </Text>
+              ) : null}
+              <CodexManualCallbackInput
+                onCopy={() => {
+                  void setClipboard(status.authUrl).then(raw => {
+                    if (raw) process.stdout.write(raw)
+                    setUrlCopied(true)
+                    setTimeout(() => setUrlCopied(false), 2000)
+                  })
+                }}
+                onSubmit={input => {
+                  const result = status.submitManualCallback(input)
+                  if (!result.ok) {
+                    setPasteError(result.error)
+                  } else {
+                    setPasteError(undefined)
+                  }
+                }}
+              />
+              {pasteError ? <Text color="error">{pasteError}</Text> : null}
+            </>
+          ) : null}
         </>
       ) : null}
-      <Text dimColor>Press Esc to cancel and go back.</Text>
     </Box>
   )
 }
@@ -947,7 +1002,12 @@ function AimlapiTopupForm({
   )
 }
 
-export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
+export function ProviderManager({
+  mode,
+  onDone,
+  initialScreen,
+  presetSelection = 'third-party',
+}: Props): React.ReactNode {
   const { columns: terminalColumns } = useTerminalSize()
   const inputColumns = Math.max(20, Math.min(80, terminalColumns - 4))
   const setAppState = useSetAppState()
@@ -973,8 +1033,17 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
   const githubRefreshEpochRef = React.useRef(0)
   const codexRefreshEpochRef = React.useRef(0)
   const [screen, setScreen] = React.useState<Screen>(
-    mode === 'first-run' ? 'select-preset' : 'menu',
+    mode === 'first-run' ? (initialScreen ?? 'select-preset') : 'menu',
   )
+  const [presetSearchQuery, setPresetSearchQuery] = React.useState('')
+  // The preset picker's fuzzy search input lives inside FuzzyPicker, while the
+  // filtering query lives here. Returning from OAuth/model/form screens
+  // remounts the picker with an empty input, so clear the parent query too or
+  // the list stays filtered with no visible search text.
+  function returnToPresetPicker(): void {
+    setPresetSearchQuery('')
+    setScreen('select-preset')
+  }
   const [editingProfileId, setEditingProfileId] = React.useState<string | null>(null)
   const [draftProvider, setDraftProvider] = React.useState<ProviderProfile['provider']>(
     'openai',
@@ -1121,6 +1190,9 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
 
   const formSteps = React.useMemo(
     () => {
+      if (screen === 'edit-compact-model') {
+        return FORM_STEPS.filter(step => step.key === 'compactModel')
+      }
       const routeId = resolveProviderEditorRouteId(draftProvider, draft.baseUrl)
       const showsAuthHeader = routeShowsAuthHeader(routeId)
       const showsAuthHeaderValue = routeShowsAuthHeaderValue(routeId)
@@ -1141,7 +1213,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
         return true
       })
     },
-    [draft.baseUrl, draftProvider],
+    [draft.baseUrl, draftProvider, screen],
   )
   const currentStep = formSteps[formStepIndex] ?? formSteps[0] ?? FORM_STEPS[0]
   const currentStepKey = currentStep.key
@@ -1189,6 +1261,12 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
         value: 'edit',
         label: 'Edit provider',
         description: 'Update URL, model, or key',
+        disabled: !hasProfiles,
+      },
+      {
+        value: 'edit-compact-model',
+        label: 'Set compaction model',
+        description: 'Use a specific model for compaction when this profile is active',
         disabled: !hasProfiles,
       },
       {
@@ -1546,6 +1624,12 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     })
   }
 
+  // OAuth activation drops the applied markers. Keep the id alone, so compaction
+  // still finds this session's profile after another session switches the active one.
+  function rememberOAuthSessionProfile(profileId: string): void {
+    process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID = profileId
+  }
+
   async function activateSelectedProvider(profileId: string): Promise<void> {
     let providerLabel = 'provider'
 
@@ -1669,6 +1753,9 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
         ? await activateXaiOAuthSession({ model: newModel })
         : null
       const activationWarning = codexActivationWarning ?? xaiActivationWarning
+      if (isActiveCodexOAuth || isActiveXaiOAuth) {
+        rememberOAuthSessionProfile(active.id)
+      }
 
       refreshProfiles()
       const activationMessage = isActiveCodexOAuth
@@ -1846,6 +1933,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
           ? resolveEndpoints().inferenceBaseUrl
           : defaults.baseUrl,
       model: defaults.model,
+      compactModel: '',
       apiKey: defaults.apiKey ?? '',
       apiFormat: preset === 'custom' ? 'auto' : 'chat_completions',
       authHeader: '',
@@ -1944,6 +2032,42 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     setScreen('form')
   }
 
+  function startCompactModelEdit(profileId: string): void {
+    const existing = profiles.find(profile => profile.id === profileId)
+    if (!existing) {
+      return
+    }
+
+    const nextDraft = toDraft(existing)
+    setEditingProfileId(profileId)
+    setDraftProvider(existing.provider ?? 'openai')
+    setDraft(nextDraft)
+    setPresetRequiresApiKey(false)
+    setErrorMessage(undefined)
+    setFormStepIndex(0)
+    setCursorOffset(nextDraft.compactModel.length)
+    setScreen('edit-compact-model')
+  }
+
+  function persistCompactModel(compactModel: string): void {
+    const saved = editingProfileId
+      ? setProviderProfileCompactModel(editingProfileId, compactModel || undefined)
+      : null
+    if (!saved) {
+      setErrorMessage('Could not save the compaction model.')
+      return
+    }
+
+    refreshProfiles()
+    setStatusMessage(
+      saved.compactModel
+        ? `Compaction model for ${saved.name}: ${saved.compactModel}`
+        : `Cleared the compaction model for ${saved.name}`,
+    )
+    setEditingProfileId(null)
+    returnToMenu()
+  }
+
   function persistDraft(
     nextDraft: ProviderDraft = draft,
     provider: ProviderProfile['provider'] = draftProvider,
@@ -1998,6 +2122,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       name: nextDraft.name,
       baseUrl: nextDraft.baseUrl,
       model: nextDraft.model,
+      compactModel: nextDraft.compactModel.trim() || undefined,
       apiKey: nextDraft.apiKey,
       apiFormat: selectedApiFormat,
       authHeader:
@@ -2144,9 +2269,9 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
                 setScreen('form')
                 return
               }
-              setScreen('select-preset')
+              returnToPresetPicker()
             }}
-            onCancel={() => setScreen('select-preset')}
+            onCancel={() => returnToPresetPicker()}
             visibleOptionCount={2}
           />
         </Box>
@@ -2176,7 +2301,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
             setDraft(nextDraft)
             persistDraft(nextDraft)
           }}
-          onCancel={() => setScreen('select-preset')}
+          onCancel={() => returnToPresetPicker()}
         />
       </Box>
     )
@@ -2221,9 +2346,9 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
                 setScreen('form')
                 return
               }
-              setScreen('select-preset')
+              returnToPresetPicker()
             }}
-            onCancel={() => setScreen('select-preset')}
+            onCancel={() => returnToPresetPicker()}
             visibleOptionCount={2}
           />
         </Box>
@@ -2253,7 +2378,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
             setDraft(nextDraft)
             persistDraft(nextDraft)
           }}
-          onCancel={() => setScreen('select-preset')}
+          onCancel={() => returnToPresetPicker()}
         />
       </Box>
     )
@@ -2274,6 +2399,11 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
 
     setDraft(nextDraft)
     setErrorMessage(undefined)
+
+    if (screen === 'edit-compact-model') {
+      persistCompactModel(trimmed)
+      return
+    }
 
     if (formStepIndex < formSteps.length - 1) {
       const nextIndex = formStepIndex + 1
@@ -2298,16 +2428,17 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     }
 
     if (mode === 'first-run') {
-      setScreen('select-preset')
+      returnToPresetPicker()
       return
     }
 
+    setEditingProfileId(null)
     returnToMenu()
   }
 
   useKeybinding('confirm:no', handleBackFromForm, {
     context: 'Settings',
-    isActive: screen === 'form',
+    isActive: screen === 'form' || screen === 'edit-compact-model',
   })
 
   function handleBackFromPresetModel(): void {
@@ -2327,7 +2458,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       persistExistingAimlapi()
       return
     }
-    setScreen('select-preset')
+    returnToPresetPicker()
   }
 
   useKeybinding('confirm:no', handleBackFromPresetModel, {
@@ -2367,7 +2498,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     aimlapiAbortRef.current = null
     setIsAimlapiKeyValidating(false)
     setErrorMessage(undefined)
-    setScreen('select-preset')
+    returnToPresetPicker()
   }
 
   useKeybinding('confirm:no', handleBackFromAimlapiConfigured, {
@@ -2489,7 +2620,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
   // makes Esc work on preset-api-key (which also has a TextInput).
   function handleBackFromXaiOAuth(): void {
     setErrorMessage(undefined)
-    setScreen('select-preset')
+    returnToPresetPicker()
   }
 
   useKeybinding('confirm:no', handleBackFromXaiOAuth, {
@@ -2497,10 +2628,40 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     isActive: screen === 'xai-oauth',
   })
 
+  // Codex OAuth has the same manual-callback TextInput and needs the same
+  // top-level Esc registration, otherwise the input's own Esc handling can
+  // consume the key and strand the user on the OAuth screen.
+  //
+  // When the brain picker opened straight into Codex OAuth
+  // (initialScreen === 'codex-oauth'), Esc must return to the brain picker,
+  // not the third-party preset list the user never saw. Exiting is done by
+  // cancelling ProviderManager; ConsoleOAuthFlow maps a non-saved result back
+  // to its idle login screen.
+  function handleBackFromCodexOAuth(): void {
+    setErrorMessage(undefined)
+    if (mode === 'first-run' && initialScreen === 'codex-oauth') {
+      onDone({ action: 'cancelled', message: 'Codex OAuth skipped' })
+      return
+    }
+    returnToPresetPicker()
+  }
+
+  useKeybinding('confirm:no', handleBackFromCodexOAuth, {
+    context: 'Settings',
+    isActive: screen === 'codex-oauth',
+  })
+
   function renderPresetSelection(): React.ReactNode {
-    const canUseCodexOAuth = !isBareMode()
-    const canUseXaiOAuth = !isBareMode()
-    const options: OptionWithDescription<string>[] = ORDERED_PROVIDER_PRESETS.map(preset => {
+    const isCustomSelection = mode === 'first-run' && presetSelection === 'custom'
+    const presets = ORDERED_PROVIDER_PRESETS.filter(preset => {
+      if (mode !== 'first-run') return true
+      return isCustomSelection
+        ? preset === 'custom' || preset === 'custom-anthropic'
+        : preset !== 'custom' && preset !== 'custom-anthropic'
+    })
+    const canUseCodexOAuth = !isCustomSelection && !isBareMode()
+    const canUseXaiOAuth = !isCustomSelection && !isBareMode()
+    const options: OptionWithDescription<string>[] = presets.map(preset => {
       const metadata = getProviderPresetUiMetadata(preset)
       return {
         value: preset,
@@ -2553,43 +2714,109 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       })
     }
 
+    const handlePresetSelect = (value: string): void => {
+      if (value === 'skip') {
+        closeWithCancelled('Provider setup skipped')
+        return
+      }
+      if (value === 'openai' && !isBareMode()) {
+        setEditingProfileId(null)
+        setScreen('openai-auth')
+        return
+      }
+      if (value === 'codex-oauth') {
+        setScreen('codex-oauth')
+        return
+      }
+      if (value === 'xai-oauth') {
+        setScreen('xai-oauth')
+        return
+      }
+      startCreateFromPreset(value as ProviderPreset)
+    }
+
+    if (mode === 'first-run') {
+      if (isCustomSelection) {
+        return (
+          <Box flexDirection="column" gap={1}>
+            <Text color="permission" bold>
+              Select your custom provider below:
+            </Text>
+            <Select
+              options={options}
+              onChange={handlePresetSelect}
+              onCancel={() => closeWithCancelled('Provider setup skipped')}
+              visibleOptionCount={options.length}
+            />
+            <Text dimColor>
+              ↑/↓ to navigate · Enter to select · Esc to cancel
+            </Text>
+          </Box>
+        )
+      }
+
+      const query = presetSearchQuery.trim().toLowerCase()
+      const filteredOptions = query
+        ? options
+            .map((option, index) => {
+              const label = getProviderOptionText(option.label).toLowerCase()
+              const value = String(option.value).toLowerCase()
+              const description = (option.description ?? '').toLowerCase()
+              const searchableText = `${label} ${value} ${description}`
+              const words = label.split(/[^a-z0-9]+/).filter(Boolean)
+              const score = label.startsWith(query)
+                ? 0
+                : words.some(word => word.startsWith(query))
+                  ? 1
+                  : label.includes(query)
+                    ? 2
+                    : value.startsWith(query)
+                      ? 3
+                      : searchableText.includes(query)
+                        ? 4
+                        : Number.POSITIVE_INFINITY
+              return { option, index, score, searchableText }
+            })
+            .filter(result => Number.isFinite(result.score))
+            .sort((a, b) => a.score - b.score || a.index - b.index)
+            .map(result => result.option)
+        : options
+
+      return (
+        <FuzzyPicker
+          title={
+            isCustomSelection
+              ? 'Select your custom provider below:'
+              : 'Select your third-party provider below:'
+          }
+          placeholder="Search providers…"
+          items={filteredOptions}
+          getKey={option => option.value}
+          onQueryChange={setPresetSearchQuery}
+          onSelect={option => handlePresetSelect(option.value)}
+          onCancel={() => closeWithCancelled('Provider setup skipped')}
+          hidePaneBorder
+          visibleCount={12}
+          emptyMessage="No matching providers"
+          renderItem={(option, focused) => (
+            <Text color={focused ? 'suggestion' : undefined}>
+              {option.label}
+            </Text>
+          )}
+        />
+      )
+    }
+
     return (
       <Box flexDirection="column" gap={1}>
-        <Text color="remember" bold>
-          {mode === 'first-run' ? 'Set up provider' : 'Choose provider preset'}
-        </Text>
+        <Text color="remember" bold>Choose provider preset</Text>
         <Text dimColor>
           Pick a preset, then complete the details it needs.
         </Text>
         <Select
           options={options}
-          onChange={(value: string) => {
-            if (value === 'skip') {
-              closeWithCancelled('Provider setup skipped')
-              return
-            }
-            if (value === 'openai' && !isBareMode()) {
-              setEditingProfileId(null)
-              setScreen('openai-auth')
-              return
-            }
-            if (value === 'codex-oauth') {
-              setScreen('codex-oauth')
-              return
-            }
-            if (value === 'xai-oauth') {
-              setScreen('xai-oauth')
-              return
-            }
-            startCreateFromPreset(value as ProviderPreset)
-          }}
-          onCancel={() => {
-            if (mode === 'first-run') {
-              closeWithCancelled('Provider setup skipped')
-              return
-            }
-            returnToMenu()
-          }}
+          onChange={handlePresetSelect}
+          onCancel={() => returnToMenu()}
           visibleOptionCount={Math.min(13, options.length)}
         />
       </Box>
@@ -2604,7 +2831,11 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     return (
       <Box flexDirection="column" gap={1}>
         <Text color="remember" bold>
-          {editingProfileId ? 'Edit provider profile' : 'Create provider profile'}
+          {screen === 'edit-compact-model'
+            ? `Set compaction model: ${draft.name}`
+            : editingProfileId
+              ? 'Edit provider profile'
+              : 'Create provider profile'}
         </Text>
         <Text dimColor>{displayStep.helpText}</Text>
         <Text dimColor>
@@ -4069,7 +4300,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
             setErrorMessage(undefined)
             switch (value) {
               case 'add':
-                setScreen('select-preset')
+                returnToPresetPicker()
                 break
               case 'activate':
                 if (canSwitchActiveProvider) {
@@ -4079,6 +4310,11 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
               case 'edit':
                 if (hasProfiles) {
                   setScreen('select-edit')
+                }
+                break
+              case 'edit-compact-model':
+                if (hasProfiles) {
+                  setScreen('select-compact-model')
                 }
                 break
               case 'delete':
@@ -4284,6 +4520,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       name: chatGPTPlan.label,
       baseUrl: chatGPTPlan.defaultBaseUrl,
       model,
+      compactModel: planProfile?.compactModel ?? '',
       apiKey: '',
       apiFormat: 'auto',
       authHeader: '',
@@ -4308,7 +4545,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
               { value: 'plan', label: 'ChatGPT plan', description: 'Continue with ChatGPT and use your plan on the public Responses API' },
             ]}
             onChange={value => value === 'key' ? startCreateFromPreset('openai') : setScreen('chatgpt-plan')}
-            onCancel={() => setScreen('select-preset')}
+            onCancel={() => returnToPresetPicker()}
           />
         </Box>
       )
@@ -4330,7 +4567,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     case 'xai-oauth':
       content = (
         <XaiOAuthSetup
-          onBack={() => setScreen('select-preset')}
+          onBack={() => returnToPresetPicker()}
           onConfigured={async (tokens, persistCredentials) => {
             const payload: ProviderProfileInput = {
               provider: 'xai',
@@ -4345,7 +4582,10 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
               storedXaiOAuthProfileId,
             )
             const saved = existing
-              ? updateProviderProfile(existing.id, payload)
+              ? updateProviderProfile(existing.id, {
+                  ...payload,
+                  compactModel: existing.compactModel,
+                })
               : addProviderProfile(payload, { makeActive: false })
 
             if (!saved) {
@@ -4375,6 +4615,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
             const activationWarning = await activateXaiOAuthSession({
               model: saved.model,
             })
+            rememberOAuthSessionProfile(saved.id)
             // Update the running session's model — otherwise the next
             // request keeps hitting the previous provider's model name
             // (e.g. kimi-k2.6) and gets a 400 "Model not found" against
@@ -4419,7 +4660,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     case 'codex-oauth':
       content = (
         <CodexOAuthSetup
-          onBack={() => setScreen('select-preset')}
+          onBack={handleBackFromCodexOAuth}
           onConfigured={async (tokens, persistCredentials) => {
             const payload: ProviderProfileInput = {
               provider: 'openai',
@@ -4434,7 +4675,10 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
               storedCodexOAuthProfileId,
             )
             const saved = existing
-              ? updateProviderProfile(existing.id, payload)
+              ? updateProviderProfile(existing.id, {
+                  ...payload,
+                  compactModel: existing.compactModel,
+                })
               : addProviderProfile(payload, { makeActive: false })
 
             if (!saved) {
@@ -4467,6 +4711,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
             const settingsOverrideError =
               clearStartupProviderOverrideFromUserSettings()
             const activationWarning = await activateCodexOAuthSession(tokens)
+            rememberOAuthSessionProfile(saved.id)
             setHasStoredCodexOAuthCredentials(true)
             setStoredCodexOAuthProfileId(saved.id)
             refreshProfiles()
@@ -4500,6 +4745,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
       )
       break
     case 'form':
+    case 'edit-compact-model':
       content = renderForm()
       break
     case 'preset-model':
@@ -4548,6 +4794,15 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
         'No providers available. Add one first.',
         profileId => {
           startEditProfile(profileId)
+        },
+      )
+      break
+    case 'select-compact-model':
+      content = renderProfileSelection(
+        'Set compaction model',
+        'No providers available. Add one first.',
+        profileId => {
+          startCompactModelEdit(profileId)
         },
       )
       break
@@ -4633,7 +4888,10 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
   }
 
   return (
-    <Pane color="permission">
+    <Pane
+      color="permission"
+      hideBorder={mode === 'first-run'}
+    >
       {isInitializing ? (
         <Box flexDirection="column" gap={1}>
           <Text color="remember" bold>Loading providers...</Text>

@@ -112,7 +112,7 @@ import {
 import { shouldSkipSessionPersistence } from './sessionPersistencePolicy.js'
 import { jsonParse, jsonStringify } from './slowOperations.js'
 import {
-  isTranscriptFileLockHeldByAsyncOperation,
+  isTranscriptFileLockClaimedByAsyncOperation,
   withTranscriptFileLock,
   withTranscriptFileLockSync,
 } from './transcriptFileLock.js'
@@ -1787,6 +1787,8 @@ class Project {
   private writeQueues = new Map<string, TranscriptWriteOperation[]>()
   private rewriteBarrierFiles = new Set<string>()
   private pendingRewriteCounts = new Map<string, number>()
+  /** Synchronous appends queued behind an async write, until they are written. */
+  private deferredSynchronousAppends = new Map<string, Set<{ data: string }>>()
   private pendingDirectAppends = new Map<string, Set<Promise<void>>>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
   private activeDrain: Promise<void> | null = null
@@ -1805,6 +1807,7 @@ class Project {
     this.writeQueues = new Map()
     this.rewriteBarrierFiles = new Set()
     this.pendingRewriteCounts = new Map()
+    this.deferredSynchronousAppends = new Map()
     this.pendingDirectAppends = new Map()
   }
 
@@ -1954,12 +1957,42 @@ class Project {
   _deferSynchronousAppend(filePath: string, data: string): boolean {
     if (
       !this.rewriteBarrierFiles.has(filePath) &&
-      !isTranscriptFileLockHeldByAsyncOperation(filePath)
+      !this.deferredSynchronousAppends.has(filePath) &&
+      !isTranscriptFileLockClaimedByAsyncOperation(filePath)
     ) {
       return false
     }
-    this.queueDirectAppend(filePath, { data })
+    const deferred = this.deferredSynchronousAppends.get(filePath) ?? new Set()
+    this.deferredSynchronousAppends.set(filePath, deferred)
+    const append = { data }
+    deferred.add(append)
+    const settle = () => {
+      deferred.delete(append)
+      if (
+        deferred.size === 0 &&
+        this.deferredSynchronousAppends.get(filePath) === deferred
+      ) {
+        this.deferredSynchronousAppends.delete(filePath)
+      }
+    }
+    this.queueDirectAppend(filePath, {
+      data,
+      resolve: settle,
+      reject: error => {
+        settle()
+        logError(error)
+      },
+    })
     return true
+  }
+
+  /** The transcript tail as it will read once deferred appends are written. */
+  private readFileTailWithDeferredAppends(filePath: string): string {
+    const deferred = this.deferredSynchronousAppends.get(filePath) ?? []
+    return (
+      readFileTailSync(filePath) +
+      Array.from(deferred, append => append.data).join('')
+    )
   }
 
   private async runRewriteOperation(
@@ -2284,7 +2317,7 @@ class Project {
     // One sync tail read to refresh SDK-mutable fields. Same
     // LITE_READ_BUF_SIZE window readLiteMetadata uses. Empty string on
     // failure → extract returns null → cache is the only source of truth.
-    const tail = readFileTailSync(sessionFile)
+    const tail = this.readFileTailWithDeferredAppends(sessionFile)
 
     // Absorb any fresher SDK-written title/tag into our cache. If the SDK
     // wrote while we had the session open, our cache is stale — the tail
@@ -6853,10 +6886,7 @@ export async function loadMessageLogs(limit?: number): Promise<LogOption[]> {
 
   // enrichLogs returns fresh unshared objects — mutate in place to avoid
   // re-spreading every 30-field LogOption just to renumber the index.
-  const sorted = sortLogs(enriched)
-  sorted.forEach((log, i) => {
-    log.value = i
-  })
+  const sorted = assignSequentialLogValues(sortLogs(enriched))
   return sorted
 }
 
@@ -6913,11 +6943,7 @@ async function loadAllProjectsMessageLogsFull(
   }
 
   // deduped values are fresh from getLogsWithoutIndex — safe to mutate
-  const sorted = sortLogs([...deduped.values()])
-  sorted.forEach((log, i) => {
-    log.value = i
-  })
-  return sorted
+  return assignSequentialLogValues(sortLogs([...deduped.values()]))
 }
 
 export async function loadAllProjectsMessageLogsProgressive(
@@ -6947,9 +6973,7 @@ export async function loadAllProjectsMessageLogsProgressive(
   const { logs, nextIndex } = await enrichLogs(sorted, 0, initialEnrichCount)
 
   // enrichLogs returns fresh unshared objects — safe to mutate in place
-  logs.forEach((log, i) => {
-    log.value = i
-  })
+  assignSequentialLogValues(logs)
   return { logs, allStatLogs: sorted, nextIndex }
 }
 
@@ -7006,9 +7030,7 @@ export async function loadSameRepoMessageLogsProgressive(
   )
 
   // enrichLogs returns fresh unshared objects — safe to mutate in place
-  logs.forEach((log, i) => {
-    log.value = i
-  })
+  assignSequentialLogValues(logs)
   return { logs, allStatLogs, nextIndex }
 }
 
@@ -7945,6 +7967,18 @@ function extractJsonStringFieldPrefix(
 }
 
 /**
+ * Reassigns each log's display index after filtering, enrichment, or sorting.
+ * The input logs are fresh or caller-owned, so this avoids copying their
+ * complete metadata objects just to update the index.
+ */
+function assignSequentialLogValues(logs: LogOption[]): LogOption[] {
+  logs.forEach((log, index) => {
+    log.value = index
+  })
+  return logs
+}
+
+/**
  * Deduplicates logs by sessionId, keeping the entry with the newest
  * modified time. Returns sorted logs with sequential value indices.
  */
@@ -8004,11 +8038,7 @@ export async function getSessionFilesLite(
   }
 
   // logs are freshly pushed above — safe to mutate in place
-  const sorted = sortLogs(logs)
-  sorted.forEach((log, i) => {
-    log.value = i
-  })
-  return sorted
+  return assignSequentialLogValues(sortLogs(logs))
 }
 
 /**

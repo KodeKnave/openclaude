@@ -7,6 +7,7 @@ import {
   EXTERNAL_PERMISSION_MODES,
   PERMISSION_MODES,
 } from '../permissions/PermissionMode.js'
+import type { PluginOptionValues } from '../plugins/pluginOptionsStorage.js'
 import { MarketplaceSourceSchema } from '../plugins/schemas.js'
 import { CLAUDE_CODE_SETTINGS_SCHEMA_URL } from './constants.js'
 import { PermissionRuleSchema } from './permissionValidation.js'
@@ -359,7 +360,7 @@ export const DeniedMcpServerEntrySchema = lazySchema(() =>
  * - Renaming fields without keeping the old name
  *
  * TO ENSURE BACKWARD COMPATIBILITY:
- * 1. Run: npm run test:file -- test/utils/settings/backward-compatibility.test.ts
+ * 1. Run: npm run test:file -- src/utils/settings/test/backward-compatibility.test.ts
  * 2. If tests fail, you've introduced a breaking change
  * 3. When adding new fields, add a test to BACKWARD_COMPATIBILITY_CONFIGS
  *
@@ -1271,6 +1272,12 @@ export const SettingsSchema = lazySchema(() =>
         .describe(
           'Reduce or disable animations for accessibility (spinner shimmer, flash effects, etc.)',
         ),
+      redactShellSecrets: z
+        .boolean()
+        .optional()
+        .describe(
+          'Redact likely secrets (private keys, known token formats, credential assignments) from Bash and PowerShell output before the model sees it. Best effort, on by default. Only honored in user, managed and --settings settings, so a project cannot turn it off.',
+        ),
       autoMemoryEnabled: z
         .boolean()
         .optional()
@@ -1466,6 +1473,7 @@ export type PluginHookMatcher = {
   hooks: HookCommand[]
   pluginRoot: string
   pluginName: string
+  pluginOptionDefaults?: PluginOptionValues
   pluginId: string // format: "pluginName@marketplaceName"
 }
 

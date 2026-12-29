@@ -4,8 +4,8 @@
 
 import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import { isUtf8 } from 'node:buffer'
-import { mkdir, open, writeFile, type FileHandle } from 'fs/promises'
-import { join } from 'path'
+import { link, lstat, mkdir, mkdtemp, open, rename, rm, writeFile, type FileHandle } from 'fs/promises'
+import { dirname, join } from 'path'
 import { getProjectRoot, getSessionId } from '../bootstrap/state.js'
 import {
   BYTES_PER_TOKEN,
@@ -115,6 +115,9 @@ export function getToolResultsDir(): string {
 // Preview size in bytes for the reference message
 export const PREVIEW_SIZE_BYTES = 2000
 
+/** Text read on each side of a preview cut when the preview is redacted. */
+export const REDACTION_WINDOW_BYTES = 64 * 1024
+
 export type PreviewMode = 'text' | 'json' | 'head-only'
 export type PreviewStrategy = 'complete' | 'head-tail' | 'head-only'
 
@@ -149,6 +152,43 @@ export async function ensureToolResultsDir(): Promise<void> {
   }
 }
 
+/** Publish complete spills atomically, reusing files already present on replay. */
+async function publishToolResult(filepath: string, content: string): Promise<void> {
+  try {
+    // Replays are common: retain the existing file without rewriting its data.
+    await lstat(filepath)
+    return
+  } catch (error) {
+    if (getErrnoCode(error) !== 'ENOENT') throw error
+  }
+
+  const tempDir = await mkdtemp(join(dirname(filepath), '.tool-result-'))
+  try {
+    const tempPath = join(tempDir, 'output')
+    await writeFile(tempPath, content, { encoding: 'utf-8', flag: 'wx' })
+    // link is an atomic exclusive publish on the same filesystem. A racing
+    // replay either wins with complete bytes or observes the complete winner.
+    try {
+      await link(tempPath, filepath)
+    } catch (error) {
+      const code = getErrnoCode(error)
+      // Android can deny link with EACCES even in a writable directory.
+      if (
+        code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOSYS' &&
+        code !== 'EOPNOTSUPP' && code !== 'ENOTSUP'
+      ) throw error
+      // A racing replay can replace a complete spill with another complete
+      // copy. Never stream bytes directly into the visible destination.
+      await rename(tempPath, filepath)
+    }
+  } finally {
+    // Failed/partial writes must never become a reusable spill on a later turn.
+    await rm(tempDir, { recursive: true, force: true }).catch(error => {
+      logForDebugging(`Failed to clean up temporary tool result: ${getErrnoCode(error) ?? 'unknown error'}`)
+    })
+  }
+}
+
 /**
  * Persist a tool result to disk and return information about the persisted file
  *
@@ -180,9 +220,9 @@ export async function persistToolResult(
   // tool_use_id is unique per invocation and content is deterministic for a
   // given id, so skip if the file already exists. This prevents re-writing
   // the same content on every API turn when microcompact replays the
-  // original messages. Use 'wx' instead of a stat-then-write race.
+  // original messages. Publish only after the write has completed.
   try {
-    await writeFile(filepath, contentStr, { encoding: 'utf-8', flag: 'wx' })
+    await publishToolResult(filepath, contentStr)
     logForDebugging(
       `Persisted tool result to ${filepath} (${formatFileSize(originalSize)})`,
     )
@@ -560,17 +600,35 @@ async function readFileBytes(
  * Build the same bounded text preview from a file without loading the full
  * spill into memory. Size is derived from the opened handle so callers cannot
  * provide stale metadata that would make the omitted-byte marker inaccurate.
+ *
+ * `redact` runs on a window much larger than the preview before the preview is
+ * cut, so a cut cannot separate a secret from the name that identifies it. The
+ * omitted-byte count is approximate when it changes the text's length. `cut`
+ * tells it which end of a window stops in the middle of the file.
  */
 export async function generateFilePreview(
   filepath: string,
   maxBytes: number,
+  redact?: (text: string, cut?: 'start' | 'end') => string,
 ): Promise<PreviewResult> {
+  // latin1 round-trips every byte, including invalid UTF-8.
+  const applyRedaction = (buffer: Buffer, cut?: 'start' | 'end'): Buffer =>
+    redact
+      ? Buffer.from(redact(buffer.toString('latin1'), cut), 'latin1')
+      : buffer
   const byteLimit = Math.max(0, Math.floor(maxBytes))
   const handle = await open(filepath, 'r')
   try {
     const fileSizeBytes = (await handle.stat()).size
-    if (fileSizeBytes <= byteLimit) {
-      const content = await readFileBytes(handle, 0, fileSizeBytes)
+    // Redaction can shrink the text, so separate head and tail windows that
+    // overlap could both show all of it. Such a file is redacted as a whole.
+    const wholeFileLimit = redact
+      ? Math.max(byteLimit, 2 * REDACTION_WINDOW_BYTES)
+      : byteLimit
+    if (fileSizeBytes <= wholeFileLimit) {
+      const content = applyRedaction(
+        await readFileBytes(handle, 0, fileSizeBytes),
+      )
       const decoded = content.toString('utf8')
       if (Buffer.byteLength(decoded, 'utf8') > byteLimit) {
         return generateHeadTailPreview(content, byteLimit)
@@ -585,10 +643,16 @@ export async function generateFilePreview(
 
     const targets = getHeadTailTargets(fileSizeBytes, byteLimit)
     if (targets === null) {
-      const head = await readFileBytes(
-        handle,
-        0,
-        Math.min(fileSizeBytes, byteLimit + 3),
+      const head = applyRedaction(
+        await readFileBytes(
+          handle,
+          0,
+          Math.min(
+            fileSizeBytes,
+            Math.max(redact ? REDACTION_WINDOW_BYTES : 0, byteLimit + 3),
+          ),
+        ),
+        'end',
       )
       const headEnd = chooseHeadEnd(head, byteLimit)
       const retained = head.subarray(0, headEnd)
@@ -602,17 +666,26 @@ export async function generateFilePreview(
 
     // Up to three lookahead bytes are enough to detect whether a requested
     // boundary falls inside a four-byte UTF-8 code point.
-    const headReadLength = Math.min(fileSizeBytes, targets.head + 3)
-    const tailReadLength = Math.min(fileSizeBytes, targets.tail + 3)
-    const tailReadStart = fileSizeBytes - tailReadLength
-    const [head, tail] = await Promise.all([
+    const windowBytes = redact ? REDACTION_WINDOW_BYTES : 0
+    const headReadLength = Math.min(
+      fileSizeBytes,
+      Math.max(windowBytes, targets.head + 3),
+    )
+    const tailReadLength = Math.min(
+      fileSizeBytes,
+      Math.max(windowBytes, targets.tail + 3),
+    )
+    const [rawHead, rawTail] = await Promise.all([
       readFileBytes(handle, 0, headReadLength),
-      readFileBytes(handle, tailReadStart, tailReadLength),
+      readFileBytes(handle, fileSizeBytes - tailReadLength, tailReadLength),
     ])
+    const head = applyRedaction(rawHead, 'end')
+    const tail = applyRedaction(rawTail, 'start')
+    const tailReadStart = fileSizeBytes - tail.length
     const headEnd = chooseHeadEnd(head, targets.head)
     const localTailStart = chooseTailStart(tail, targets.tail)
     const tailStart = tailReadStart + localTailStart
-    const omittedBytes = tailStart - headEnd
+    const omittedBytes = Math.max(0, tailStart - headEnd)
     const marker = formatOmissionMarker(omittedBytes)
     const headBuffer = head.subarray(0, headEnd)
     const tailBuffer = tail.subarray(localTailStart)

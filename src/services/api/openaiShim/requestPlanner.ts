@@ -1,3 +1,4 @@
+import { stripUnsignedThinking } from '../../../utils/messages/content.js'
 import { isClaude5ModelId } from '../../../utils/model/modelIdMatch.js'
 
 export function hydrateOpenAIShimCompatibilityEnv(
@@ -11,33 +12,42 @@ export function hydrateOpenAIShimCompatibilityEnv(
   },
 ): void {
   if (dependencies.isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI)) {
-    const key = processEnv.GEMINI_API_KEY ?? processEnv.GOOGLE_API_KEY
-    if (key && !processEnv.OPENAI_API_KEY) processEnv.OPENAI_API_KEY = key
+    const key =
+      processEnv.GEMINI_API_KEY?.trim() || processEnv.GOOGLE_API_KEY?.trim()
+    if (key && !processEnv.OPENAI_API_KEY?.trim())
+      processEnv.OPENAI_API_KEY = key
     return
   }
   if (dependencies.isEnvTruthy(processEnv.OPENCLAUDE_USE_MISTRAL)) {
-    if (processEnv.MISTRAL_API_KEY && !processEnv.OPENAI_API_KEY)
-      processEnv.OPENAI_API_KEY = processEnv.MISTRAL_API_KEY
+    const key = processEnv.MISTRAL_API_KEY?.trim()
+    if (key && !processEnv.OPENAI_API_KEY?.trim())
+      processEnv.OPENAI_API_KEY = key
     return
   }
   if (dependencies.isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB)) {
     processEnv.OPENAI_API_KEY =
-      processEnv.GITHUB_COPILOT_KEY ??
-      processEnv.OPENAI_API_KEY ??
-      processEnv.GITHUB_TOKEN ??
-      processEnv.GH_TOKEN ??
+      processEnv.GITHUB_COPILOT_KEY?.trim() ||
+      processEnv.OPENAI_API_KEY?.trim() ||
+      processEnv.GITHUB_TOKEN?.trim() ||
+      processEnv.GH_TOKEN?.trim() ||
       ''
     return
   }
-  if (processEnv.BANKR_BASE_URL && !processEnv.OPENAI_BASE_URL)
-    processEnv.OPENAI_BASE_URL = processEnv.BANKR_BASE_URL
-  if (processEnv.BANKR_MODEL && !processEnv.OPENAI_MODEL)
-    processEnv.OPENAI_MODEL = processEnv.BANKR_MODEL
-  const credential = dependencies.resolveRouteCredentialValue({
-    processEnv,
-    baseUrl: processEnv.OPENAI_BASE_URL ?? processEnv.OPENAI_API_BASE,
-  })
-  if (credential && !processEnv.OPENAI_API_KEY)
+  const bankrBaseUrl = processEnv.BANKR_BASE_URL?.trim()
+  if (bankrBaseUrl && !processEnv.OPENAI_BASE_URL?.trim())
+    processEnv.OPENAI_BASE_URL = bankrBaseUrl
+  const bankrModel = processEnv.BANKR_MODEL?.trim()
+  if (bankrModel && !processEnv.OPENAI_MODEL?.trim())
+    processEnv.OPENAI_MODEL = bankrModel
+  const credential = dependencies
+    .resolveRouteCredentialValue({
+      processEnv,
+      baseUrl:
+        processEnv.OPENAI_BASE_URL?.trim() ||
+        processEnv.OPENAI_API_BASE?.trim(),
+    })
+    ?.trim()
+  if (credential && !processEnv.OPENAI_API_KEY?.trim())
     processEnv.OPENAI_API_KEY = credential
 }
 
@@ -274,11 +284,21 @@ export function createRequestBodyPlanner(context: RequestBodyPlannerContext) {
   // params.messages, params.tools, etc. are already in Anthropic format
   // (they originate from the Anthropic SDK). We pass them through directly,
   // only adding the top-level system (as string or content-block array)
-  // and max_tokens.
+  // and max_tokens. Claude models also drop unsigned thinking; other models on
+  // this transport (e.g. Qwen) may need their own reasoning echoed back.
   const buildAnthropicMessagesBody = (): Record<string, unknown> => {
+    const isClaudeModel = request.resolvedModel
+      .toLowerCase()
+      .includes('claude-')
     const anthropicBody: Record<string, unknown> = {
       model: request.resolvedModel,
-      messages: params.messages,
+      messages: isClaudeModel
+        ? params.messages.map(msg =>
+            msg.role === 'assistant' && Array.isArray(msg.content)
+              ? { ...msg, content: stripUnsignedThinking(msg.content) }
+              : msg,
+          )
+        : params.messages,
       max_tokens: params.max_tokens,
       stream: params.stream ?? false,
     }

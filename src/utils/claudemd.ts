@@ -355,6 +355,15 @@ function stripHtmlCommentSpans(raw: string): string {
 }
 
 /**
+ * The text that parseMemoryFileContent caps for a MEMORY.md entrypoint
+ * (AutoMem/TeamMem): frontmatter and block-level HTML comments removed, before
+ * truncateEntrypointContent. Used to measure an index the way it will load.
+ */
+export function getLoadedMemoryEntrypointText(rawContent: string): string {
+  return stripHtmlComments(parseFrontmatterPaths(rawContent).content).content
+}
+
+/**
  * Parses raw memory file content into a MemoryFileInfo. Pure function — no I/O.
  *
  * When includeBasePath is given, @include paths are resolved in the same lex
@@ -1180,15 +1189,20 @@ export function filterInjectedMemoryFiles(
   return files.filter(f => f.type !== 'AutoMem' && f.type !== 'TeamMem')
 }
 
-export const getClaudeMds = (
+export const getClaudeMds = async (
   memoryFiles: MemoryFileInfo[],
   filter?: (type: MemoryType) => boolean,
-): string => {
+): Promise<string> => {
   const memories: string[] = []
   const skipProjectLevel = getFeatureValue_CACHED_MAY_BE_STALE(
     'tengu_paper_halyard',
     false,
   )
+  // Only describe team memory as shared when sync can run in this session;
+  // otherwise the team directory is a local folder that nobody else sees.
+  const teamMemSynced = feature('TEAMMEM')
+    ? await teamMemPaths!.isTeamMemorySyncEnabledForSession()
+    : false
 
   for (const file of memoryFiles) {
     if (filter && !filter(file.type)) continue
@@ -1201,7 +1215,9 @@ export const getClaudeMds = (
           : file.type === 'Local'
             ? " (user's private project instructions, not checked in)"
             : feature('TEAMMEM') && file.type === 'TeamMem'
-              ? ' (shared team memory, synced across the organization)'
+              ? teamMemSynced
+                ? ' (shared team memory, synced across the organization)'
+                : ' (team memory folder, stored locally and not synced in this session)'
               : file.type === 'AutoMem'
                 ? " (user's auto-memory, persists across conversations)"
                 : " (user's private global instructions for all projects)"
@@ -1209,7 +1225,7 @@ export const getClaudeMds = (
       const content = file.content.trim()
       if (feature('TEAMMEM') && file.type === 'TeamMem') {
         memories.push(
-          `Contents of ${file.path}${description}:\n\n<team-memory-content source="shared">\n${content}\n</team-memory-content>`,
+          `Contents of ${file.path}${description}:\n\n<team-memory-content source="${teamMemSynced ? 'shared' : 'local'}">\n${content}\n</team-memory-content>`,
         )
       } else {
         memories.push(`Contents of ${file.path}${description}:\n\n${content}`)

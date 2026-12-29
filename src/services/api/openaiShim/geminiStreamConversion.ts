@@ -19,7 +19,7 @@ export type GeminiStreamDependencies = {
   ): ReaderCanceller
   createProviderStreamTrace: typeof createProviderStreamTrace
   createStreamAbortError(): DOMException
-  getStreamIdleTimeoutMs(): number
+  getStreamIdleTimeoutMs(responseUrl?: string): number
   makeMessageId(): string
   readWithIdleTimeout(
     reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -57,11 +57,12 @@ export async function* geminiSseToAnthropic(
   let contentBlockIndex = 0
   let hasEmittedStart = false
   let hasEmittedTextStart = false
+  let hasEmittedThinkingStart = false
   let hasEmittedCurrentTool = false
   let hasToolUse = false
   let usage: Partial<AnthropicUsage> | undefined
   let finishReason: string | undefined
-  const streamIdleTimeoutMs = getStreamIdleTimeoutMs()
+  const streamIdleTimeoutMs = getStreamIdleTimeoutMs(response.url)
   let lastDataTime = performance.now()
   let streamComplete = false
   let protocolComplete = false
@@ -95,6 +96,12 @@ export async function* geminiSseToAnthropic(
       (finishReason !== 'SAFETY' && finishReason !== 'RECITATION')
     ) {
       return
+    }
+    if (hasEmittedThinkingStart) {
+      throwIfStreamAborted(signal)
+      yield { type: 'content_block_stop' as const, index: contentBlockIndex }
+      contentBlockIndex++
+      hasEmittedThinkingStart = false
     }
     if (!hasEmittedTextStart) {
       throwIfStreamAborted(signal)
@@ -172,7 +179,7 @@ export async function* geminiSseToAnthropic(
           protocolComplete = true
           yield* emitMessageStart()
           yield* emitBlockedNotice()
-          if (hasEmittedTextStart || hasEmittedCurrentTool) {
+          if (hasEmittedTextStart || hasEmittedThinkingStart || hasEmittedCurrentTool) {
             throwIfStreamAborted(signal)
             yield { type: 'content_block_stop', index: contentBlockIndex }
           }
@@ -211,7 +218,9 @@ export async function* geminiSseToAnthropic(
         if (parsed.usageMetadata && typeof parsed.usageMetadata === 'object') {
           const metadata = parsed.usageMetadata as Record<string, number>
           usage = buildAnthropicUsageFromRawUsage({
-            input_tokens: metadata.promptTokenCount ?? 0,
+            input_tokens:
+              (metadata.promptTokenCount ?? 0) +
+              (metadata.toolUsePromptTokenCount ?? 0),
             output_tokens:
               (metadata.candidatesTokenCount ?? 0) +
               (metadata.thoughtsTokenCount ?? 0),
@@ -241,11 +250,37 @@ export async function* geminiSseToAnthropic(
             | { name?: string; args?: unknown }
             | undefined
 
-          if (text) {
-            if (hasEmittedCurrentTool) {
+          if (text && part.thought === true) {
+            // Thought summaries are reasoning, not reply text: emit them as a
+            // thinking block, like `reasoning_content` on the OpenAI path.
+            if (hasEmittedTextStart || hasEmittedCurrentTool) {
               throwIfStreamAborted(signal)
               yield { type: 'content_block_stop', index: contentBlockIndex }
               contentBlockIndex++
+              hasEmittedTextStart = false
+              hasEmittedCurrentTool = false
+            }
+            if (!hasEmittedThinkingStart) {
+              throwIfStreamAborted(signal)
+              yield {
+                type: 'content_block_start',
+                index: contentBlockIndex,
+                content_block: { type: 'thinking', thinking: '' },
+              }
+              hasEmittedThinkingStart = true
+            }
+            throwIfStreamAborted(signal)
+            yield {
+              type: 'content_block_delta',
+              index: contentBlockIndex,
+              delta: { type: 'thinking_delta', thinking: text },
+            }
+          } else if (text) {
+            if (hasEmittedThinkingStart || hasEmittedCurrentTool) {
+              throwIfStreamAborted(signal)
+              yield { type: 'content_block_stop', index: contentBlockIndex }
+              contentBlockIndex++
+              hasEmittedThinkingStart = false
               hasEmittedCurrentTool = false
             }
             if (!hasEmittedTextStart) {
@@ -264,11 +299,12 @@ export async function* geminiSseToAnthropic(
               delta: { type: 'text_delta', text },
             }
           } else if (functionCall?.name) {
-            if (hasEmittedTextStart) {
+            if (hasEmittedTextStart || hasEmittedThinkingStart) {
               throwIfStreamAborted(signal)
               yield { type: 'content_block_stop', index: contentBlockIndex }
               contentBlockIndex++
               hasEmittedTextStart = false
+              hasEmittedThinkingStart = false
             }
             if (hasEmittedCurrentTool) {
               throwIfStreamAborted(signal)
@@ -313,7 +349,7 @@ export async function* geminiSseToAnthropic(
 
     yield* emitMessageStart()
     yield* emitBlockedNotice()
-    if (hasEmittedTextStart || hasEmittedCurrentTool) {
+    if (hasEmittedTextStart || hasEmittedThinkingStart || hasEmittedCurrentTool) {
       throwIfStreamAborted(signal)
       yield { type: 'content_block_stop', index: contentBlockIndex }
     }

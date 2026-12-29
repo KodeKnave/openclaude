@@ -28,6 +28,7 @@ import { maybeRecordPluginHint } from '../../utils/plugins/hintRecommendation.js
 import { exec } from '../../utils/Shell.js';
 import type { ExecResult } from '../../utils/ShellCommand.js';
 import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js';
+import { redactShellOutput, redactShellOutputFile } from '../../utils/shellOutputRedaction.js';
 import { semanticBoolean } from '../../utils/semanticBoolean.js';
 import { semanticNumber } from '../../utils/semanticNumber.js';
 import { getCachedPowerShellPath } from '../../utils/shell/powershellDetection.js';
@@ -38,7 +39,7 @@ import { isOutputLineTruncated } from '../../utils/terminal.js';
 import { buildLargeToolResultMessage, ensureToolResultsDir, generateFilePreview, generatePreview, getToolResultPath, PREVIEW_SIZE_BYTES, type PreviewStrategy } from '../../utils/toolResultStorage.js';
 import { shouldUseSandbox } from '../BashTool/shouldUseSandbox.js';
 import { BackgroundHint } from '../BashTool/UI.js';
-import { buildImageToolResult, isImageOutput, resetCwdIfOutsideProject, resizeShellImageOutput, stdErrAppendShellResetMessage, stripEmptyLines } from '../BashTool/utils.js';
+import { buildImageToolResult, formatShellOutput, isImageOutput, resetCwdIfOutsideProject, resizeShellImageOutput, stdErrAppendShellResetMessage, stripEmptyLines } from '../BashTool/utils.js';
 import { trackGitOperations } from '../shared/gitOperationTracking.js';
 import { interpretCommandResult } from './commandSemantics.js';
 import { powershellToolHasPermission } from './powershellPermissions.js';
@@ -80,10 +81,19 @@ export async function persistPowerShellOutputFile(
         await copyFile(sourcePath, dest);
       }
     }
+    try {
+      await redactShellOutputFile(dest, truncated);
+    } catch (e) {
+      // Never leave an unredacted copy where the model is told to read it.
+      await unlink(dest).catch(() => {});
+      throw e;
+    }
     const previewSourcePath = truncated ? sourcePath : dest;
     const previewResult = await generateFilePreview(
       previewSourcePath,
       PREVIEW_SIZE_BYTES,
+      // A capped file is previewed from the unredacted source.
+      redactShellOutput,
     ).catch(error => {
       logError(error instanceof Error ? error : new Error(getErrorMessage(error)));
       return undefined;
@@ -542,6 +552,7 @@ const outputSchema = lazySchema(() => z.object({
   isAbort: z.boolean().optional().describe('Whether the command was cancelled through the abort path'),
   abortReason: z.string().optional().describe('Normalized abort reason when the command was cancelled'),
   abortMessage: z.string().optional().describe('Safe user-facing abort explanation'),
+  exitCode: z.number().optional().describe('Exit code of the completed command'),
   returnCodeInterpretation: z.string().optional().describe('Semantic interpretation for non-error exit codes with special meaning'),
   isImage: z.boolean().optional().describe('Flag to indicate if stdout contains image data'),
   persistedOutputPath: z.string().optional().describe('Path to persisted full output when too large for inline'),
@@ -683,6 +694,8 @@ export const PowerShellTool = buildTool({
   renderToolUseErrorMessage,
   mapToolResultToToolResultBlockParam({
     interrupted,
+    exitCode,
+    returnCodeInterpretation,
     stdout,
     stderr,
     isImage,
@@ -729,6 +742,7 @@ export const PowerShellTool = buildTool({
       processedStdout = normalizedStdout.replace(/^(\s*\n)+/, '');
       processedStdout = processedStdout.trimEnd();
     }
+    const output = formatShellOutput(processedStdout, exitCode, returnCodeInterpretation, persistedOutputPath);
     let errorMessage = normalizedStderr.trim();
     if (interrupted) {
       if (normalizedStderr) errorMessage += EOL;
@@ -748,7 +762,7 @@ export const PowerShellTool = buildTool({
     return {
       tool_use_id: toolUseID,
       type: 'tool_result' as const,
-      content: [processedStdout, errorMessage, backgroundInfo].filter(Boolean).join('\n'),
+      content: [output, errorMessage, backgroundInfo].filter(Boolean).join('\n'),
       is_error: interrupted
     };
   },
@@ -853,8 +867,8 @@ export const PowerShellTool = buildTool({
         }
         return {
           data: {
-            stdout: bgExtracted.stripped,
-            stderr: [result.stderr || '', stderrForShellReset].filter(Boolean).join('\n'),
+            stdout: redactShellOutput(bgExtracted.stripped),
+            stderr: [redactShellOutput(result.stderr || ''), stderrForShellReset].filter(Boolean).join('\n'),
             interrupted: false,
             isAbort: false,
             backgroundTaskId: result.backgroundTaskId,
@@ -887,7 +901,9 @@ export const PowerShellTool = buildTool({
       // Stripping runs unconditionally (subagent output must stay clean too);
       // only the dialog recording is main-thread-only.
       const extracted = extractClaudeCodeHints(stdout, input.command);
-      stdout = extracted.stripped;
+      stdout = isImageOutput(extracted.stripped)
+        ? extracted.stripped
+        : redactShellOutput(extracted.stripped);
       if (isMainThread && extracted.hints.length > 0) {
         for (const hint of extracted.hints) maybeRecordPluginHint(hint);
       }
@@ -900,7 +916,7 @@ export const PowerShellTool = buildTool({
         throw new Error(result.preSpawnError);
       }
       if (interpretation.isError && !isAbort) {
-        let errorStdout = stdout;
+        let errorStdout = redactShellOutput(stdout);
         if (result.outputFilePath && result.outputTaskId) {
           const persistedForError = await persistPowerShellOutputFile(
             result.outputFilePath,
@@ -930,7 +946,7 @@ export const PowerShellTool = buildTool({
             );
           }
         }
-        throw new ShellError(errorStdout, result.stderr || '', result.code, result.interrupted, {
+        throw new ShellError(errorStdout, redactShellOutput(result.stderr || ''), result.code, result.interrupted, {
           abortReason: result.abortReason,
           abortMessage: result.abortMessage,
           isAbort: result.isAbort
@@ -987,9 +1003,10 @@ export const PowerShellTool = buildTool({
           // accurate — mapToolResultToToolResultBlockParam's defensive
           // fallthrough will send text, not an image block.
           isImage = false;
+          compressedStdout = redactShellOutput(stdout);
         }
       }
-      const finalStderr = [result.stderr || '', stderrForShellReset].filter(Boolean).join('\n');
+      const finalStderr = [redactShellOutput(result.stderr || ''), stderrForShellReset].filter(Boolean).join('\n');
       logEvent('tengu_powershell_tool_command_executed', {
         command_type: getCommandTypeForLogging(input.command),
         stdout_length: compressedStdout.length,
@@ -1012,6 +1029,7 @@ export const PowerShellTool = buildTool({
           isAbort: result.isAbort,
           abortReason: result.abortReason,
           abortMessage: result.abortMessage,
+          exitCode: result.interrupted || result.isAbort ? undefined : result.code,
           returnCodeInterpretation: interpretation.message,
           isImage,
           persistedOutputPath,
@@ -1310,7 +1328,7 @@ async function* runPowerShellCommand({
           // and incorrectly returns backgroundedByUser:true. (bugs 020/021)
           continue;
         }
-        shellCommand.kill();
+        void shellCommand.kill();
       }
 
       // Check if this foreground task was backgrounded via backgroundAll() (ctrl+b)

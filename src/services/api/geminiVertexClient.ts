@@ -2,7 +2,7 @@ import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortEr
 import type { MessageCreateParamsBase } from '@anthropic-ai/sdk/resources/messages/messages'
 import { raceAbort, throwIfAborted } from '../../utils/boundedAsync.js'
 import { createCombinedAbortSignal } from '../../utils/combinedAbortSignal.js'
-import { getGeminiVertexEndpointError } from '../../utils/geminiAuth.js'
+import { getGeminiVertexEndpointError, getGeminiVertexHost } from '../../utils/geminiAuth.js'
 
 type AccessTokenProvider = () => Promise<string>
 
@@ -81,6 +81,7 @@ type GeminiVertexResponse = {
   }
   usageMetadata?: {
     promptTokenCount?: number
+    toolUsePromptTokenCount?: number
     candidatesTokenCount?: number
     totalTokenCount?: number
     thoughtsTokenCount?: number
@@ -659,9 +660,7 @@ export function createGeminiVertexClient(options: GeminiVertexClientOptions) {
       const model = options.model
       const token = await options.getAccessToken()
       throwIfAborted(signal)
-      const host = options.location === 'global'
-        ? 'aiplatform.googleapis.com'
-        : `${options.location}-aiplatform.googleapis.com`
+      const host = getGeminiVertexHost(options.location)
       const url = `https://${host}/v1/projects/${options.project}/locations/${options.location}/publishers/google/models/${model}:generateContent`
 
       const thinking = isThinkingModel(model)
@@ -832,10 +831,13 @@ export function createGeminiVertexClient(options: GeminiVertexClientOptions) {
         stop_sequence: null,
         usage: {
           // promptTokenCount includes cached tokens; report them as cache
-          // reads and keep input_tokens to the uncached remainder.
+          // reads and keep input_tokens to the uncached remainder plus
+          // built-in tool-use prompt tokens.
           input_tokens: Math.max(
             0,
-            (json.usageMetadata?.promptTokenCount ?? 0) - cachedTokens,
+            (json.usageMetadata?.promptTokenCount ?? 0) +
+              (json.usageMetadata?.toolUsePromptTokenCount ?? 0) -
+              cachedTokens,
           ),
           cache_read_input_tokens: cachedTokens,
           output_tokens: (json.usageMetadata?.candidatesTokenCount ?? 0) +
